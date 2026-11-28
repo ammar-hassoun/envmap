@@ -6,7 +6,7 @@
 [![Licence](https://img.shields.io/badge/licence-Apache--2.0-blue)](LICENSE)
 [![Docs](https://img.shields.io/badge/docs-envmap.tech-0b7285)](https://envmap.tech/docs/)
 
-[Website](https://envmap.tech) · [Docs](https://envmap.tech/docs/) · [See the demo](https://envmap.tech/demo/) · [Walk the 3D city](https://envmap.tech/play/) · [Discussions](https://github.com/ammar-hassoun/envmap/discussions)
+[Website](https://envmap.tech) · [Docs](https://envmap.tech/docs/) · [See the demo](https://envmap.tech/demo/) · [Walk the 3D city](https://envmap.tech/play/) · [Blog](https://envmap.tech/blog/) · [Discussions](https://github.com/ammar-hassoun/envmap/discussions)
 
 ![The EnvMap Overview: clusters reachable, nodes ready, pods healthy and what needs attention, on one board](docs/img/overview.webp)
 
@@ -56,7 +56,7 @@ Open SSH, RDP and VNC sessions from the browser. The password or key stays seale
 - Production targets can ask for the host's name, a ticket and a reason before a session opens.
 - Runbooks open beside the shell. A step is pasted, never run, until you press Enter.
 
-[How Privileged Access works](https://envmap.tech/docs/pam/overview/)
+[The open-source PAM](https://envmap.tech/pam/) · [Compared with JumpServer, Teleport, Warpgate and Guacamole](https://envmap.tech/pam/compare/) · [How the recording is built](https://envmap.tech/blog/how-envmap-records-a-session/) · [How Privileged Access works](https://envmap.tech/docs/pam/overview/)
 
 ### The rest of the day job, in the same place
 

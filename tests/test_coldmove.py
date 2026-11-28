@@ -625,6 +625,11 @@ def main() -> int:
         ea.vms["9"] = copy.deepcopy(eb.vms["4"])
         ea.vms["9"].update(name="spare-01")
         ea.files["datastore1"]["spare-01/spare-01.vmdk"] = 600
+        # as a real VM has them: its devices' slots, in the classic layout
+        slots = {"ParaVirtualSCSIController": 160, "VirtualAHCIController": 32, "VirtualVmxnet3": 192}
+        for d in ea.vms["9"]["devices"]:
+            if d["type"] in slots:
+                d["slot"] = slots[d["type"]]
         ea.vms["9"]["devices"] = [dict(d, file="[datastore1] spare-01/spare-01.vmdk") if d["type"] == "VirtualDisk" else dict(d)
                                   for d in ea.vms["9"]["devices"]]
         r = admin.post("/virt/migrate/go", json={"c": cea["id"], "vm": "9", "node": "", "to": ceb["id"], "dst_node": ""}).json()
@@ -637,6 +642,18 @@ def main() -> int:
         check(f"and it ends done ({job.get('state')}: {said(job)[-200:]})", job.get("state") == "done" and not ea.gone and not eb.gone)
         mine = next((j for j in admin.get("/virt/migrate/active").json().get("jobs", []) if j["id"] == r.get("id")), {})
         check("with its numbers for the page to draw", (mine.get("progress") or {}).get("total") == lab.total)
+        # what the first real ESXi hosts taught (28 November 2026): a new VM gets ESXi 8's newer
+        # motherboard layout unless it is asked for the VM's own, and then, at its first power-on,
+        # every device sits somewhere else
+        from app import moveside
+        moved_vm = next((k for k, vm in eb.vms.items() if vm["name"] == "spare-01"), "")
+        new_side = moveside.Esxi(next(c for c in store.all_virt() if c["id"] == ceb["id"]), moved_vm)
+        new_side.start()
+        nf = new_side.facts()
+        got = {c["type"]: c.get("slot") for c in nf["controllers"]} | {n["model"]: n.get("slot") for n in nf["nics"]}
+        check(f"started on the new host, the moved VM has its devices where the VM had them ({nf.get('layout')}, {got})",
+              nf.get("layout") == "i440bxHostBridge" and got == slots)
+        new_side.stop()
         r = looker.post("/virt/migrate/go", json={"c": cea["id"], "vm": "9", "node": "", "to": ceb["id"], "dst_node": ""}).json()
         check("the arrow is refused for somebody who may only look", r.get("ok") is False and "dminister" in r.get("error", ""))
         page = admin.get(f"/virt/move?c={cea['id']}&vm=5").text

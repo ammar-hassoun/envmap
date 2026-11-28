@@ -390,6 +390,39 @@ def test_pages_and_gates(esx: dict, esx_ro: dict, pve_c: dict, host: FakeEsxi, p
         r = adm.get(path)
         ok = r.status_code == 200 and "Traceback" not in r.text and "flash err" not in r.text
         check(f"{path} renders ({r.status_code}) {re.findall(r'flash err[^<]*<[^>]*>?([^<]{0,160})', r.text)[:1]}", ok)
+    # a real Proxmox node gives a VM's memory as text ("8192", or "current=8192"), where the
+    # stand-in used to give a number: every VM page of a real node was an error (28 November 2026)
+    from app import moveside, provision, pveops
+    for given, want in ((8192, 8192), ("8192", 8192), ("current=8192", 8192), ("current=4096,max=16384", 4096),
+                        (" 2048 ", 2048), (None, 7), ("", 7), ("a lot", 7), ("max=16384", 7), (True, 7)):
+        check(f"a VM's memory given as {given!r} is read as {want} MB", provision.mem_mb(given, 7) == want)
+    for form in ("{}", "current={}"):
+        pve.memory_form = form
+        px = pveops.client(pve_c)
+        cfg = pveops.call(px, "GET", "/nodes/pve-01/qemu/100/config")
+        d = pveops.vm_detail(px, "pve-01", "qemu", 100)
+        check(f"the stand-in answers like a real node: memory is the text {cfg['memory']!r}", cfg["memory"] == form.format(8192))
+        check(f"the VM's memory is a number for the page ({d['memory_mb']!r})", d["memory_mb"] == 8192 and type(d["memory_mb"]) is int)
+        for sec in ("summary", "hardware"):
+            r = adm.get(f"/virt/vm?c={P}&vm=100&node=pve-01&kind=qemu&sec={sec}")
+            check(f"the VM's {sec} page renders when memory is given as {cfg['memory']!r} ({r.status_code})",
+                  r.status_code == 200 and "Traceback" not in r.text)
+        r = adm.get(f"/virt/vm?c={P}&vm=100&node=pve-01&kind=qemu")
+        check("it reads 8.0 GiB of memory", re.search(r"Memory</td><td>(?:[\d.]+% of )?8\.0 GiB", r.text))
+        r = adm.get(f"/virt/vm?c={P}&vm=100&node=pve-01&kind=qemu&sec=hardware")
+        check("the memory box holds 8192", re.search(r'name="memory_mb"[^>]*value="8192"', r.text))
+        f = moveside.Pve(pve_c, "pve-01", "100").facts()
+        check(f"a move reads the same memory ({f['memory_mb']!r})", f["memory_mb"] == 8192)
+    pve.memory_form = "{}"
+    was = {k: pve.guests[100]["config"].pop(k) for k in ("cores", "sockets")}
+    d = pveops.vm_detail(pveops.client(pve_c), "pve-01", "qemu", 100)
+    check(f"a VM whose settings name no cores has one, in one socket ({d['cpus']}, {d['sockets']})", d["cpus"] == 1 and d["sockets"] == 1)
+    pve.guests[100]["config"].update(was)
+    was = pve.guests[200]["config"].pop("cores")
+    r = adm.get(f"/virt/vm?c={P}&vm=200&node=pve-02&kind=lxc")
+    check(f"a container with no core limit says so, and its page renders ({r.status_code})",
+          r.status_code == 200 and "every core of its node" in r.text and "None vCPU" not in r.text)
+    pve.guests[200]["config"]["cores"] = was
     r = adm.get(f"/virt/vm?c={E}&vm=1&sec=hardware")
     check("the hardware tab offers the host's ISOs and networks",
           "ISO/almalinux-9.4-x86_64-minimal.iso" in r.text and "DB Network" in r.text)

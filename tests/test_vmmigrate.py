@@ -20,6 +20,9 @@ is not comes back as a question instead of a guess.
   8. Settings → Hypervisors: save, keep on an untouched form, replace, forget
   9. somebody who may look and may not move
  10. Proxmox to Proxmox: no sign-in at all
+ 11. what the first real ESXi hosts taught (28 November 2026): the new VM gets
+     the VM's own motherboard layout; a processor the system cannot give up
+     is said before anything is built; a refusal carries its reasons
 
     ./.venv/bin/python tests/test_vmmigrate.py
 
@@ -363,6 +366,62 @@ def main() -> int:
         job = moved(admin, r, "a Proxmox VM, one click and no sign-in")
         check("it went to the node that was chosen, with its VLAN tag",
               (job.get("dst") or {}).get("node") == "pve-02" and ((job.get("dst") or {}).get("nets") or [{}])[0].get("vlan") == "20")
+        # ── 11. what the first real hosts taught ───────────────
+        from app import esxshell as shell_road, moveside
+        f = vmmove.side(conn(ca["id"]), "", "5").facts()
+        one = [{"network": "VM Network", "vlan": ""}]
+        spec = lambda src, target: moveside.esxi_spec(src, name="x", datastore="datastore1", nets=one, transfer=None,   # noqa: E731
+                                                      iso=None, target=target)
+        check(f"a VM's layout is read from its host ({f.get('layout')})", f.get("layout") == "i440bxHostBridge")
+        check("on ESXi 8 the new VM is asked for the VM's own layout by name, as the last thing in its description",
+              spec(f, "8.0.3").endswith("</firmware><motherboardLayout>i440bxHostBridge</motherboardLayout>"))
+        check("a VM with the newer layout gets the newer one",
+              spec({**f, "layout": "acpiHostBridges"}, "8.0.3").endswith("<motherboardLayout>acpiHostBridges</motherboardLayout>"))
+        check("a VM from a host that knows only the classic layout gets the classic one on ESXi 8",
+              spec({**f, "layout": ""}, "8.0.3").endswith("<motherboardLayout>i440bxHostBridge</motherboardLayout>"))
+        check("a host older than ESXi 8 is not told a word it does not know", "motherboardLayout" not in spec(f, "7.0.3"))
+        vmx = lambda src: shell_road.vmx_text(src, name="x", stem="x", nets=one, transfer=None, iso_file=None, hw="21")[0]   # noqa: E731
+        check("through the shell, the classic layout is the bridges and no layout line",
+              'pciBridge4.virtualDev = "pcieRootPort"' in vmx(f) and "motherboardLayout" not in vmx(f))
+        check("and the newer layout is its line and no bridges of the classic one",
+              'chipset.motherboardLayout = "acpi"' in vmx({**f, "layout": "acpiHostBridges"})
+              and "pciBridge" not in vmx({**f, "layout": "acpiHostBridges"}))
+        lack = moveside.cpu_lack({"cpuid.aes", "cpuid.amx_tile", "cpuid.avx512fp16", "cpuid.cet_ss"}, {"cpuid.aes"},
+                                 "fpu aes amx_tile avx512_fp16 user_shstk".split())
+        check(f"the features a running system uses and the other host lacks are named in the system's own words ({lack})",
+              lack == ["amx_tile", "avx512_fp16"])
+        check("a system that was never shown them lacks nothing",
+              moveside.cpu_lack({"cpuid.aes", "cpuid.amx_tile"}, {"cpuid.aes"}, ["fpu", "aes"]) == [])
+        real = ("receiver: this system's kernel answers on the target after 9 s\n"
+                "receiver: memory the sender uses that is not memory here: df2a000-df2afff (4 KiB)\n"
+                "receiver: network: the moving system's verdict port answers from here\n"
+                "receiver: disks: the disk controller 15ad:07c0 (010700) the system keeps through the move is not at 0000:03:00.0 here\n"
+                "receiver: processor: the sender uses features this machine does not offer: amx_tile avx512_fp16 serialize\n"
+                "envmove: the receiver refuses this system; nothing was frozen\n")
+        why = vmmove.refusal(real)
+        check(f"a refusal is told with its reasons, as the engine gave them ({why[:120]}…)",
+              "amx_tile, avx512_fp16, serialize" in why and "cannot give them up" in why
+              and "the disk controller 15ad:07c0" in why and "Nothing was frozen" in why and "df2a000" not in why)
+        check("a log without a refusal gives no reason", vmmove.refusal("disks: pass 1 sent 812 MiB\n") == "")
+        # the processor rule, before anything is built
+        another_vm(a, "11", "cpu-01", "10.20.0.91")
+        g11 = Guest("10.20.0.91", a, "11", b, sb)
+        g11.flags = "fpu aes avx2 amx_tile avx512_fp16 user_shstk"
+        world.ends["10.20.0.91"] = g11
+        a.cpu |= {"cpuid.amx_tile", "cpuid.avx512fp16", "cpuid.cet_ss"}
+        before = set(b.vms)
+        r = go(admin, ca, cb, "11", guest_user="root", guest_password=SECRET)
+        said = " ".join(r.get("problems") or [])
+        check(f"a running VM is not sent to a host whose processor lacks what it uses, and it says which features and what to do ({said[:160]}…)",
+              r.get("ok") and r.get("started") is False and "amx_tile, avx512_fp16" in said
+              and "cannot give up processor features" in said and "power it off and move it then" in said
+              and "user_shstk" not in said)
+        check("nothing was built on the other host for it", set(b.vms) == before)
+        b.cpu |= {"cpuid.amx_tile", "cpuid.avx512fp16", "cpuid.cet_ss"}
+        r = go(admin, ca, cb, "11", guest_user="root", guest_password=SECRET)
+        job = moved(admin, r, "the same VM, once the other host's processor offers the same")
+        check("the page's list of moves carries a refusal's reason when there is one",
+              "why" in admin.get("/virt/migrate/active").json().get("jobs", [{}])[0])
     finally:
         for h in (a, b, pve):
             h.stop()

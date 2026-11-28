@@ -1048,6 +1048,23 @@ _VM_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 _TAG_STRIP = re.compile(r"[^a-z0-9_.+-]")
 
 
+def mem_mb(v, default: int = 0) -> int:
+    """A guest's memory in MiB, from its Proxmox config.
+
+    Proxmox 8 and later give it as text, "8192" or "current=8192" (seen on a real
+    9.1 node: every VM answers "8192"); older ones gave a number. Whatever cannot
+    be read as either is the default, never an error on a page."""
+    if v is None or isinstance(v, bool):
+        return default
+    if isinstance(v, (int, float)):
+        return int(v)
+    for part in str(v).split(","):
+        key, _, val = part.strip().rpartition("=")
+        if key in ("", "current") and val.strip().isdigit():
+            return int(val)
+    return default
+
+
 def _size_gb(spec: str) -> float:
     """GB from a Proxmox disk spec's `size=` token (40G / 512M / 1T / 20480)."""
     m = re.search(r"(?:^|,)size=([0-9.]+)([KMGT]?)", spec)
@@ -1090,7 +1107,7 @@ def _shape_vm(node: str, vmid: int, cfg: dict, st: dict) -> dict:
         "mem_max_gb": round(int(st.get("maxmem") or 0) / 1024 ** 3, 2),
         "cores": cores, "sockets": sockets, "vcpus": cores * sockets,
         "cpu_type": cfg.get("cpu") or "kvm64",
-        "memory_mb": int(cfg.get("memory") or 0),
+        "memory_mb": mem_mb(cfg.get("memory")),
         "balloon_mb": int(balloon) if str(balloon or "").isdigit() else None,
         "ostype": cfg.get("ostype") or "",
         "agent_on": agent.startswith("1") or "enabled=1" in agent,

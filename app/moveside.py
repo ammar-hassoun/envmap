@@ -175,7 +175,7 @@ class Pve:
         return {"flavor": "proxmox", "name": cfg.get("name") or f"vm-{self.vmid}",
                 "power": st.get("status", ""), "agent_on": str(cfg.get("agent", "0")).split(",")[0] in ("1", "enabled=1"),
                 "cpus": int(cfg.get("vcpus") or sockets * cores), "sockets": sockets, "cores": cores,
-                "memory_mb": int(cfg.get("memory") or 512),
+                "memory_mb": pveops.mem_mb(cfg.get("memory"), 512),
                 "firmware": "efi" if cfg.get("bios") == "ovmf" else "bios",
                 "disks": disks, "cdroms": cds, "nics": nics, "blockers": why,
                 "blockers_off": off, "notes_off": off_notes, "config": cfg}
@@ -443,6 +443,34 @@ class Esxi:
         return list(self.es.raw("VirtualMachine", self.moid, ["config.hardware.device"])
                     .get("config.hardware.device") or [])
 
+    def layout(self) -> str:
+        """The VM's motherboard layout: "i440bxHostBridge" (PCI bridges and
+        PCIe root ports, every VM before ESXi 8), "acpiHostBridges" (what ESXi
+        8 gives a new VM of hardware 20 or later), or "" on a host that knows
+        only the first. It decides where every PCI device of the VM sits."""
+        try:
+            return str(self.es.props("VirtualMachine", self.moid, ["config.hardware.motherboardLayout"])
+                       .get("config.hardware.motherboardLayout") or "")
+        except VirtError:
+            return ""
+
+    def cpu_caps(self) -> set:
+        """The processor features this host offers its guests: the `cpuid.*`
+        capabilities that are on."""
+        raw = self.es.raw("HostSystem", self.es.refs["host"], ["config.featureCapability"])
+        out = set()
+        for el in list(raw.get("config.featureCapability") or []):
+            o = E.obj(el)
+            if str(o.get("key") or "").startswith("cpuid.") and str(o.get("value")) == "1":
+                out.add(str(o["key"]))
+        return out
+
+    def cpu_model(self) -> str:
+        try:
+            return str(E.host_detail(self.es).get("cpu_model") or "")
+        except VirtError:
+            return ""
+
     def facts(self) -> dict:
         d = E.vm_detail(self.es, self.moid)
         raw = {E.num(_text(el, "key")): E.obj(el) for el in self.raw_devices()}
@@ -482,6 +510,7 @@ class Esxi:
                 "cores": d.get("cores_per_socket") or cpus, "sockets": cpus // max(1, d.get("cores_per_socket") or cpus),
                 "memory_mb": d.get("memory_mb") or 512, "firmware": d.get("firmware") or "bios",
                 "guest_id": d.get("guest_id", ""), "hw_version": d.get("hw_version", ""),
+                "layout": self.layout(),
                 "datastore": re.sub(r"^\[([^\]]+)\].*$", r"\1", d.get("vmx", "")),
                 "disks": disks, "cdroms": d["cdroms"], "nics": nics, "blockers": why,
                 "blockers_off": off, "notes_off": off_notes,
@@ -712,7 +741,8 @@ class Esxi:
     def build(self, src: dict, *, name: str, datastore: str, nets: list[dict], transfer: dict,
               iso: str) -> dict:
         """The new VM, in the source's image: {"vm", "cd", "tcard"}."""
-        self.create(esxi_spec(src, name=name, datastore=datastore, nets=nets, transfer=transfer, iso=iso))
+        self.create(esxi_spec(src, name=name, datastore=datastore, nets=nets, transfer=transfer, iso=iso,
+                              target=str(self.es.svc.get("version") or "")))
         try:
             keys = self.device_keys()
         except Exception:
@@ -729,11 +759,37 @@ class Esxi:
             self._wait(E.cd_set(self.es, self.moid, int(key), ""))
 
 
+def cpu_lack(src_caps: set, dst_caps: set, guest_flags: list) -> list:
+    """The processor features a running system uses that the other host does
+    not offer. `src_caps`/`dst_caps`: the two hosts' capabilities as ESXi
+    names them (`cpuid.avx512fp16`); `guest_flags`: what the system itself
+    sees (`avx512_fp16`). A feature counts only when the system sees it, its
+    own host names it and the other host does not: a name the two do not
+    share is left to the engine, which asks the new VM itself."""
+    def norm(s: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", s.lower().removeprefix("cpuid."))
+    gone = {norm(k) for k in set(src_caps) - set(dst_caps)}
+    return sorted(f for f in set(guest_flags) if norm(f) in gone)
+
+
+def _esxi_major(version: str) -> int:
+    m = re.match(r"^(\d+)", version or "")
+    return int(m.group(1)) if m else 0
+
+
 def esxi_spec(src: dict, *, name: str, datastore: str, nets: list[dict], transfer: dict | None,
-              iso: str | None) -> str:
+              iso: str | None, target: str = "") -> str:
     """The new VM's ESXi configuration (ConfigSpec XML). From an ESXi source:
     the same controllers in the same PCI slots, the same hardware version.
     From Proxmox: one paravirtual SCSI controller and VMXNET3 cards.
+
+    `target`: the new host's ESXi version. ESXi 8 gives a new VM of hardware
+    20 or later the layout "acpiHostBridges" unless told otherwise, and in
+    that layout the classic slots (160, 192) do not exist: at power-on the
+    host quietly puts every device somewhere else. Seen on the first real
+    hosts, 28 November 2026: the disk controller of a new VM was at 02:00.0
+    instead of 03:00.0, and the engine refused the move. So the VM's own
+    layout is asked for, by name, wherever the host knows the word.
 
     With `iso` None the VM gets an empty CD drive, no transfer card, and
     starts from its disk: the new VM of a powered-off move, which EnvMap
@@ -830,7 +886,17 @@ def esxi_spec(src: dict, *, name: str, datastore: str, nets: list[dict], transfe
             + "<bootOptions><efiSecureBootEnabled>false</efiSecureBootEnabled>"
             + ("<bootOrder xsi:type=\"VirtualMachineBootOptionsBootableCdromDevice\"/>" if iso is not None else "")
             + "</bootOptions>"
-            + f"<firmware>{'efi' if src['firmware'] == 'efi' else 'bios'}</firmware>")
+            + f"<firmware>{'efi' if src['firmware'] == 'efi' else 'bios'}</firmware>"
+            + _layout_xml(src, target))
+
+
+def _layout_xml(src: dict, target: str) -> str:
+    """The VM's own motherboard layout for the new VM, on a host that knows
+    the word (ESXi 8). A VM from an older host has the classic one."""
+    if src["flavor"] != "esxi" or _esxi_major(target) < 8:
+        return ""
+    layout = src.get("layout") if src.get("layout") in ("i440bxHostBridge", "acpiHostBridges") else "i440bxHostBridge"
+    return f"<motherboardLayout>{layout}</motherboardLayout>"
 
 
 def gz(data: bytes) -> tuple[bytes, str]:

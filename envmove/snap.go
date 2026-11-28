@@ -407,7 +407,21 @@ func keptHere(keep []string) []string {
 		g := strings.Fields(pciIdentity(f[0]))
 		switch {
 		case len(g) < 3 || g[1] == ":":
-			bad = append(bad, fmt.Sprintf("the disk controller %s (%s) the system keeps through the move is not at %s here", f[1], f[2], f[0]))
+			line := fmt.Sprintf("the disk controller %s (%s) the system keeps through the move is not at %s here", f[1], f[2], f[0])
+			// where a controller of that kind is instead: it says at once that the
+			// new VM's devices are laid out differently from the VM's
+			var at []string
+			if devs, err := pciList(); err == nil {
+				for _, d := range devs {
+					if d.Live == f[1] {
+						at = append(at, d.Addr)
+					}
+				}
+			}
+			if len(at) > 0 {
+				line += "; one of that kind is at " + strings.Join(at, ", ") + ": the new VM's devices are laid out differently from the VM's"
+			}
+			bad = append(bad, line)
 		case g[1] == f[1]:
 			// the same device at the same address
 		case f[2] == g[2] && (f[2] == "010802" || f[2] == "010601"):

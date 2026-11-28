@@ -12069,6 +12069,7 @@ def _migrate_job(j: dict) -> dict:
             "last": (log[-1]["text"] if log else "")[:300],
             "last_kind": (log[-1].get("kind") if log else "") or "",
             "mode": j.get("mode") or "live", "progress": j.get("progress") or {},
+            "why": (j.get("why") or "")[:900],
             "passes": sum(1 for e in log if e.get("kind") == "guest" and e.get("text", "").startswith("disks: pass"))}
 
 

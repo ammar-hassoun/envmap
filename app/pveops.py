@@ -132,6 +132,23 @@ def _size_gib(s: str) -> float:
 
 DISK_KEY = re.compile(r"^(scsi|virtio|sata|ide|efidisk|tpmstate|rootfs|mp)\d*$")
 
+mem_mb = provision.mem_mb
+
+
+def _whole(v, default=None):
+    """A count from a config or status answer, which may be a number or its text."""
+    try:
+        return int(float(str(v).strip()))
+    except (TypeError, ValueError):
+        return default
+
+
+def _figure(v) -> float:
+    try:
+        return float(str(v).strip())
+    except (TypeError, ValueError):
+        return 0.0
+
 
 # ── reading ────────────────────────────────────────────────────
 def vm_detail(px, node: str, kind: str, vmid) -> dict:
@@ -181,7 +198,7 @@ def vm_detail(px, node: str, kind: str, vmid) -> dict:
                     ips.append(ip)
         except VirtError:
             pass
-    maxmem = st.get("maxmem") or 0
+    maxmem = _figure(st.get("maxmem"))
     snaplist = [{"id": s.get("name", ""), "name": s.get("name", ""),
                  "description": (s.get("description") or "").strip(),
                  "created": s.get("snaptime", ""), "parent": s.get("parent", ""),
@@ -197,16 +214,17 @@ def vm_detail(px, node: str, kind: str, vmid) -> dict:
         "state": {"running": "running", "stopped": "stopped",
                   "paused": "paused"}.get(st.get("qmpstatus") or st.get("status"),
                                           st.get("status", "")),
-        "cpus": cfg.get("cores"), "sockets": cfg.get("sockets", 1),
-        "memory_mb": cfg.get("memory"), "ostype": cfg.get("ostype", ""),
+        # a VM without the setting has one core; a container without it may use every core of its node
+        "cpus": _whole(cfg.get("cores"), 1 if kind == "qemu" else None), "sockets": _whole(cfg.get("sockets"), 1) or 1,
+        "memory_mb": mem_mb(cfg.get("memory"), 512), "ostype": cfg.get("ostype", ""),
         "guest_os": dict(OS_TYPES).get(cfg.get("ostype", ""), {"debian": "Debian", "ubuntu": "Ubuntu",
                                        "centos": "CentOS", "alpine": "Alpine", "archlinux": "Arch Linux",
                                        "fedora": "Fedora", "opensuse": "openSUSE"}.get(cfg.get("ostype", ""),
                                                                                        cfg.get("ostype", ""))),
         "notes": cfg.get("description", ""), "onboot": str(cfg.get("onboot", "0")) == "1",
         "bios": cfg.get("bios", "seabios"), "agent": str(cfg.get("agent", "")).startswith("1"),
-        "cpu_pct": round((st.get("cpu") or 0) * 100, 1) if st.get("status") == "running" else None,
-        "mem_pct": round((st.get("mem") or 0) / maxmem * 100, 1) if maxmem and st.get("status") == "running" else None,
+        "cpu_pct": round(_figure(st.get("cpu")) * 100, 1) if st.get("status") == "running" else None,
+        "mem_pct": round(_figure(st.get("mem")) / maxmem * 100, 1) if maxmem and st.get("status") == "running" else None,
         "uptime": _uptime(st.get("uptime")), "ips": ips, "lock": cfg.get("lock", ""),
         "template": str(cfg.get("template", "0")) == "1",
         "disks": disks, "nics": nics, "cdroms": cds, "snapshots": snaplist,

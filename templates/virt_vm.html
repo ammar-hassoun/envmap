@@ -104,7 +104,7 @@
 <div class="vgrid">
   <div class="card"><div class="card-h">Usage</div><div class="card-b">
     <table class="kvt">
-      <tr><td class="k">CPU</td><td>{% if vm.cpu_pct is not none %}{{ vm.cpu_pct }}% of {% endif %}{{ vm.cpus }} vCPU{{ 's' if vm.cpus != 1 }}
+      <tr><td class="k">CPU</td><td>{% if vm.cpu_pct is not none %}{{ vm.cpu_pct }}% of {% endif %}{% if vm.cpus %}{{ vm.cpus }} vCPU{{ 's' if vm.cpus != 1 }}{% else %}every core of its node (no limit set){% endif %}
         {%- if vm.cores_per_socket and vm.cores_per_socket > 1 %} ({{ vm.cores_per_socket }} per socket){% elif vm.sockets and vm.sockets > 1 %} × {{ vm.sockets }} sockets{% endif %}</td></tr>
       <tr><td class="k">Memory</td><td>{% if vm.mem_pct is not none %}{{ vm.mem_pct }}% of {% endif %}{{ ((vm.memory_mb or 0) / 1024)|round(1) }} GiB</td></tr>
       {% if vm.committed_gib is defined %}<tr><td class="k">On disk</td><td>{{ vm.committed_gib }} GiB</td></tr>{% endif %}
@@ -151,7 +151,7 @@
   <span class="hint">{% if flavor == 'esxi' %}most guests need to be off for this, unless hot-add is enabled{% endif %}</span></div>
   <div class="card-b">
   <form data-act="vm.resources" data-label="Change CPU and memory" class="vform">
-    <label>vCPUs<input type="number" name="cpus" min="1" max="768" value="{{ vm.cpus }}" required {{ vb.no(caps, 'admin') }}></label>
+    <label>vCPUs<input type="number" name="cpus" min="1" max="768" value="{{ vm.cpus or '' }}" required {{ vb.no(caps, 'admin') }}></label>
     {% if flavor == 'esxi' %}
     <label>Cores per socket<input type="number" name="cores_per_socket" min="1" max="768" value="{{ vm.cores_per_socket or 1 }}" {{ vb.no(caps, 'admin') }}></label>
     {% else %}

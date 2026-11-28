@@ -355,11 +355,18 @@ def vmx_text(src: dict, *, name: str, stem: str, nets: list[dict], transfer: dic
         put("bios.bootOrder", "cdrom,hdd")
     put("nvram", f"{stem}.nvram")
     put("uuid.action", "create")
-    put("pciBridge0.present", "TRUE")
-    for b in (4, 5, 6, 7):
-        put(f"pciBridge{b}.present", "TRUE")
-        put(f"pciBridge{b}.virtualDev", "pcieRootPort")
-        put(f"pciBridge{b}.functions", "8")
+    if src["flavor"] == "esxi" and src.get("layout") == "acpiHostBridges":
+        # the VM has ESXi 8's newer motherboard layout: the same for the new VM,
+        # or its devices would sit elsewhere (seen on a real host, 28 November
+        # 2026). In this layout the host makes the bridges itself.
+        put("chipset.motherboardLayout", "acpi")
+    else:
+        # the classic layout, which a settings file without that line has
+        put("pciBridge0.present", "TRUE")
+        for b in (4, 5, 6, 7):
+            put(f"pciBridge{b}.present", "TRUE")
+            put(f"pciBridge{b}.virtualDev", "pcieRootPort")
+            put(f"pciBridge{b}.functions", "8")
     put("vmci0.present", "TRUE")
     put("hpet0.present", "TRUE")
     put("svga.present", "TRUE")

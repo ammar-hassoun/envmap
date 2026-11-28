@@ -166,7 +166,8 @@ def target(dst, facts: dict, *, name: str, storage: str, nets: list[dict], plan:
         folder = (plan or {}).get("folder", "")
         wheres = [E.ds_path(plan["datastore"], f"{folder}/{f}") for f in plan["disks"]]
         return {"vm": made["vm"], "vmx": made["vmx"], "wheres": wheres}
-    dst.create(moveside.esxi_spec(facts, name=name, datastore=storage, nets=nets, transfer=None, iso=None))
+    dst.create(moveside.esxi_spec(facts, name=name, datastore=storage, nets=nets, transfer=None, iso=None,
+                                  target=str(dst.es.svc.get("version") or "")))
     try:
         d = E.vm_detail(dst.es, dst.moid)
         ctrl = {c["key"]: (c["type"], int(c.get("bus") or 0)) for c in d["controllers"]}

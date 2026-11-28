@@ -339,6 +339,7 @@ class EsxiShell:
                 "tools": "guestToolsNotRunning", "ip": "", "notes": "", "firmware": v.get("firmware", "bios"),
                 "secure_boot": False, "enter_setup": False, "uptime": 0, "snapshots": [], "current": "",
                 "devices": devices, "vmx": f"[{m.group(1)}] {m.group(2)}", "hw": f"vmx-{v['virtualHW.version']}",
+                "layout": "acpiHostBridges" if v.get("chipset.motherboardLayout") == "acpi" else "i440bxHostBridge",
                 "vmx_keys": v}
         return moid
 
@@ -658,7 +659,8 @@ class Guest:
                        "lockdown=[none] integrity confidentiality\nkernelfile=1\nmkrx=/usr/bin/dracut\n"
                        "iptool=/usr/sbin/ip\ngzip=/usr/bin/gzip\nnm=/usr/bin/nmcli\nos=AlmaLinux 9.4 (Seafoam Ocelot)\n"
                        "selinux=unconfined_u:unconfined_r:unconfined_t:s0\nmount=plain /dev/sda2\nroot=/dev/sda2\n"
-                       "defroute=default via 10.20.0.1 dev ens192\nbusy=0\n")
+                       "defroute=default via 10.20.0.1 dev ens192\nbusy=0\n"
+                       + (f"flags= {self.flags}\n" if getattr(self, "flags", "") else ""))
         self.scripts.append(script)
         if "gzip -dc /tmp/envmove.gz" in script:
             data = gzip.decompress(self.files.get("/tmp/envmove.gz", b""))

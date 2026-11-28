@@ -170,7 +170,7 @@ func bootInit() {
 	time.Sleep(time.Second)
 	// The CDs: the receiver itself (with the drivers bundle) and this move's settings.
 	var cfg *bootConfig
-	modloop := ""
+	modloop, cdDir := "", ""
 	for i := 0; i < 8; i++ {
 		dev := fmt.Sprintf("/dev/sr%d", i)
 		if _, err := os.Stat(dev); err != nil {
@@ -184,7 +184,7 @@ func bootInit() {
 		if b, err := os.ReadFile(dir + "/envmove.jsn"); err == nil {
 			var c bootConfig
 			if json.Unmarshal(b, &c) == nil {
-				cfg = &c
+				cfg, cdDir = &c, dir
 			}
 		}
 		if _, err := os.Stat(dir + "/boot/modloop"); err == nil {
@@ -217,6 +217,9 @@ func bootInit() {
 	if cfg == nil {
 		say("no settings CD (envmove.jsn); nothing to do")
 		halt()
+	}
+	if cfg.Role == "look" {
+		lookInit(cdDir) // report what this machine's devices are, twice: it never returns
 	}
 	if cfg.Role != "" {
 		coldInit(cfg) // a helper of a powered-off move: it never returns

@@ -250,6 +250,7 @@ echo "root=$(findmnt -rn -o SOURCE /)"
 swapon --show=NAME --noheadings 2>/dev/null | sed 's/^/swap=/'
 r=$(ip -4 route show default 2>/dev/null | head -1)
 echo "defroute=$r"
+echo "flags=$(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2-)"
 [ -f /run/envmove.pid ] && kill -0 "$(cat /run/envmove.pid)" 2>/dev/null && echo busy=1 || echo busy=0
 """
 
@@ -414,6 +415,24 @@ def check(user, form: dict) -> dict:
         if getattr(src, "road", "") == "shell":
             notes += src.pinned
             src.pinned = []
+    # A running system cannot give up processor features. Between two ESXi
+    # hosts both say what they offer, and the guest says what it sees: said
+    # here, before anything is built (first seen on real hosts, 28 November
+    # 2026: found only by the receiver, 40 seconds and a whole new VM later).
+    if not off and src.flavor == "esxi" and dst.flavor == "esxi" and not same_vm and g.get("flags"):
+        try:
+            lack = moveside.cpu_lack(src.cpu_caps(), dst.cpu_caps(), g["flags"].split())
+        except VirtError as e:
+            lack = []
+            notes.append(f"the two hosts' processors could not be compared: {e}")
+        if lack:
+            a, b = src.cpu_model(), dst.cpu_model()
+            problems.append(
+                f"{dst_conn.get('name', 'the new host')}'s processor" + (f" ({b})" if b else "")
+                + f" does not have features this running system uses on {src_conn.get('name', 'its host')}"
+                + (f" ({a})" if a else "") + f": {', '.join(lack)}. A running system cannot give up processor "
+                "features, so it cannot move there while it runs. Move it to a host with the same or a newer "
+                "processor, or power it off and move it then")
     # where the guest's SSH is, settled now and kept for the whole move
     guest_at = ""
     if getattr(src, "road", "") == "shell" and not off:
@@ -916,7 +935,11 @@ def watch(job: dict, src, dst) -> None:
                     text += got
                 if "THAWED" in text or ("envmove:" in text and "WAITING" not in text
                                         and _engine_running(src) is False):
-                    _after_failure(job, "the move did not happen; the VM carries on where it was", thawed=True)
+                    why = refusal(text)
+                    if why:
+                        update(job, lambda c: c.update(why=why))
+                    _after_failure(job, (why + " " if why else "the move did not happen; ")
+                                   + "the VM carries on where it was", thawed=True)
                     return
                 if quiet >= 2 and not src.agent_ok():
                     phase(job, "frozen", "the VM stopped answering: it is frozen while its memory crosses to the new VM")
@@ -978,6 +1001,27 @@ def watch(job: dict, src, dst) -> None:
             if errors >= 120 and state in ("copying", "frozen"):
                 phase(job, "stuck", "the hypervisors have not answered for minutes: decide once they do")
             time.sleep(5)
+
+
+def refusal(log: str) -> str:
+    """Why the new VM refused the system, in a sentence for the page, out of
+    the engine's own lines. "" when the engine did not say it was refused."""
+    if "the receiver refuses this system" not in log:
+        return ""
+    out = []
+    for line in log.splitlines():
+        t = line.strip()
+        if t.startswith("receiver: processor: the sender uses features this machine does not offer: "):
+            out.append("its processor does not have features this running system uses ("
+                       + ", ".join(t.split(": ", 2)[2].split(": ", 1)[-1].split()) + "), and a running system "
+                       "cannot give them up: move it to a host with the same or a newer processor, or power it "
+                       "off and move it then")
+        elif t.startswith("receiver: disks: "):
+            out.append(t.removeprefix("receiver: disks: "))
+        elif t.startswith("receiver: kernel: ") or t.startswith("receiver: network: this receiver cannot reach"):
+            out.append(t.removeprefix("receiver: ").split(": ", 1)[1])
+    return ("The new VM cannot take this running system: " + "; ".join(out) + ". Nothing was frozen."
+            if out else "The new VM refused this running system before anything was frozen.")
 
 
 def _shows_system(dst, limit: float) -> bool:

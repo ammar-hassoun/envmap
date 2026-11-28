@@ -221,6 +221,7 @@
             (g.breaks ? ' · ' + g.breaks + ' connection break' + (g.breaks > 1 ? 's' : '') + ', carried on' : '')
           : 'The two helpers are being made and started.';
       }
+      if (msg && j.why && j.state === 'undone') msg += ' ' + j.why;
       ban.hidden = !msg;
       if (msg) { ban.textContent = msg; ban.className = 'flash' + (j.state === 'done' ? '' : j.state === 'undone' ? ' warn' : ' err'); }
       $('[data-job-decide]').hidden = isOffJob || !(j.state === 'stuck' || j.state === 'frozen');

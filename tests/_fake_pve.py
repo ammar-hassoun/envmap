@@ -208,6 +208,11 @@ class FakePve:
                 return self.guest(m, node, rest[0], int(rest[1]), rest[2:], p)
         raise KeyError(path)
 
+    memory_form = "{}"                               # "current={}" is the other form a node may give
+
+    def memory_text(self, mb) -> str:
+        return self.memory_form.format(mb)
+
     def guest(self, m, node, kind, vmid, rest, p):
         g = self._g(vmid)
         cfg = g["config"]
@@ -222,7 +227,8 @@ class FakePve:
                            "reset": "running", "suspend": "paused", "resume": "running"}[op]
             return 200, self.upid(node, f"qm{op}", vmid)
         if rest == ["config"] and m == "GET":
-            return 200, cfg
+            # a real node (Proxmox 8 and later) gives a VM's memory as text; a container's is a number
+            return 200, ({**cfg, "memory": self.memory_text(cfg["memory"])} if kind == "qemu" and "memory" in cfg else cfg)
         if rest == ["config"] and m in ("POST", "PUT"):
             for k, v in p.items():
                 if k == "delete":

@@ -10,6 +10,10 @@ steps fails a test instead of passing by the stand-in's kindness:
 
     A VM CANNOT START WHILE ANOTHER RUNNING VM HOLDS ITS DISK (ESXi's lock).
 
+    A NEW VM GETS ESXi 8's NEWER MOTHERBOARD LAYOUT UNLESS TOLD OTHERWISE, and
+    at its first power-on every device is then put on a slot of that layout,
+    whatever slot was asked for. Seen on a real host, 28 November 2026.
+
     A HELPER SAYS NOTHING unless it runs. What the two helpers say comes from
     one ColdLab, by the clock, and a test turns its knobs.
 """
@@ -198,6 +202,33 @@ class ColdEsxi(FakeEsxi):
                 return vm["name"]
         return ""
 
+    @staticmethod
+    def lay_out(vm: dict) -> None:
+        """What the host does to a VM's slots at its first power-on."""
+        if vm.get("laid"):
+            return
+        vm["laid"] = True
+        placed = [d for d in vm["devices"] if d["type"].endswith("SCSIController") or d["type"] == "VirtualNVMEController"]
+        placed += [d for d in vm["devices"] if d["type"] in ("VirtualVmxnet3", "VirtualE1000e", "VirtualE1000")]
+        placed += [d for d in vm["devices"] if d["type"] == "VirtualAHCIController"]
+        if (vm.get("layout") or "i440bxHostBridge") == "acpiHostBridges":
+            own = {d.get("slot") for d in placed if d.get("slot") is not None}
+            if own and all(32 <= int(s) < 160 for s in own):
+                free = (s for s in range(32, 160) if s not in own)
+                for d in placed:
+                    if d.get("slot") is None:
+                        d["slot"] = next(free)
+            else:
+                # slots of the other layout do not exist here: every device is placed afresh
+                for i, d in enumerate(placed):
+                    d["slot"] = 32 + i
+        else:
+            free = iter((160, 192, 224, 256, 1184, 1216))
+            used = {d.get("slot") for d in placed}
+            for d in placed:
+                if d.get("slot") is None:
+                    d["slot"] = next(s for s in free if s not in used) if d["type"] != "VirtualAHCIController" else 33
+
     def read_file(self, ds: str, path: str):
         for moid, f in self.serials.items():
             vm = self.vms.get(moid)
@@ -213,6 +244,8 @@ class ColdEsxi(FakeEsxi):
             return self._task(vm["name"], "powerOn", error=f"Failed to lock the file: a disk of this virtual machine "
                                                             f"is in use by {held}")
         out = super().op_PowerOnVM_Task(req, this)
+        if vm["power"] == "poweredOn":
+            self.lay_out(vm)
         if role_of(vm["name"]) and vm["power"] == "poweredOn":
             self.lab.start(role_of(vm["name"]), len(self._files_of(vm)))
         return out
@@ -251,6 +284,10 @@ class ColdEsxi(FakeEsxi):
         vm["devices"] = [{"type": "VirtualPCIController", "key": 100}]
         vm["firmware"] = _t(cfg, "firmware") or "bios"
         vm["notes"] = _t(cfg, "annotation")
+        vm["hw"] = _t(cfg, "version") or "vmx-21"
+        # what ESXi 8 does: hardware 20 and later gets the newer layout unless the caller names one
+        vm["layout"] = _t(cfg, "motherboardLayout") or (
+            "acpiHostBridges" if int(vm["hw"].split("-")[1]) >= 20 else "i440bxHostBridge")
         known = {f for x in self.vms.values() for f in self._files_of(x)}
         made = 0
         for ch in cfg:
@@ -260,6 +297,9 @@ class ColdEsxi(FakeEsxi):
             t, k = dev.get(XSI), int(_t(dev, "key"))
             back, con = _k(dev, "backing"), _k(dev, "connectable")
             d = {"type": t, "key": abs(k) * 10}
+            slot = _k(dev, "slotInfo")
+            if slot is not None and _t(slot, "pciSlotNumber"):
+                d["slot"] = int(_t(slot, "pciSlotNumber"))
             if t.endswith("Controller"):
                 d["bus"] = int(_t(dev, "busNumber") or 0)
             elif t == "VirtualDisk":
@@ -334,6 +374,8 @@ class ColdShell(EsxiShell):
                         raise ValueError(f"Failed to lock the file: a disk of this virtual machine is in use by {x['name']}")
             if op == "vmsvc/unregister" and self.keep_on_list and role:
                 raise ValueError("The operation is not allowed in the current state")
+            if op == "vmsvc/power.on":
+                ColdEsxi.lay_out(vm)
             if op == "vmsvc/destroy" and vm["power"] != "poweredOn":
                 # ESXi deletes every disk attached to the VM, wherever its file is
                 for d in vm["devices"]:

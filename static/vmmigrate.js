@@ -463,7 +463,8 @@
       return j.last || '';
     }
     if (j.state === 'done') return '✓ Moved: it runs on ' + j.to.name + '. The old VM is kept on ' + j.from.name + ', powered off and renamed, until you delete it.';
-    if (j.state === 'undone') return '↺ Undone: the VM carries on where it was, on ' + j.from.name + '. What was built for the move was removed.';
+    if (j.state === 'undone') return '↺ Undone: the VM carries on where it was, on ' + j.from.name + '. What was built for the move was removed.' +
+      (j.why ? ' ' + j.why : '');
     if (j.state === 'failed') return '✕ The move could not start; nothing changed for the VM. ' + cap(j.last || '');
     if (j.state === 'stuck') return '⚠ This move needs you: open Details to bring the VM back or keep it on the new host. ' + cap(j.last || '');
     if (j.state === 'frozen') return 'The VM is paused for a moment while its memory crosses.';

@@ -111,6 +111,8 @@ class FakeEsxi:
         # API behaves as it does on the free licence: it reads, and refuses the
         # rest with VMware's own sentence (measured on ESXi 7.0 and 8.0).
         self.licence = ("vSphere 8 Enterprise Plus", "esx.enterprisePlus.cpuPackage")
+        # the processor features this host offers its guests, as ESXi names them
+        self.cpu = {"cpuid.aes", "cpuid.avx", "cpuid.avx2", "cpuid.avx512f", "cpuid.sse4_2"}
         self.read_only = False
         self.refused: list[str] = []
         self.tickets: set = set()
@@ -458,6 +460,11 @@ class FakeEsxi:
                 f'<PhysicalNic xsi:type="PhysicalNic"><device>vmnic{i}</device><mac>3c:fd:fe:0a:11:0{i}</mac>'
                 f'<linkSpeed><speedMb>{25000 if i < 2 else 0}</speedMb><duplex>true</duplex></linkSpeed>'
                 f'<driver>i40en</driver></PhysicalNic>' for i in range(4)) + '</val>')
+        if p == "config.featureCapability":
+            return ('<val xsi:type="ArrayOfHostFeatureCapability">' + "".join(
+                f'<HostFeatureCapability xsi:type="HostFeatureCapability"><key>{x(k)}</key>'
+                f'<featureName>{x(k)}</featureName><value>1</value></HostFeatureCapability>'
+                for k in sorted(self.cpu)) + '</val>')
         if p == "config.service":
             return ('<val xsi:type="HostServiceInfo">' + "".join(
                 f'<service><key>{s["key"]}</key><label>{x(s["label"])}</label><required>false</required>'
@@ -552,6 +559,10 @@ class FakeEsxi:
         }
         if p in simple:
             return simple[p]
+        if p == "config.hardware.motherboardLayout":
+            if self.old:
+                raise Fault("InvalidProperty", "config.hardware.motherboardLayout")
+            return S(vm.get("layout") or "i440bxHostBridge")
         if p == "runtime.bootTime":
             return S("2026-11-12T08:00:00Z", "xsd:dateTime") if on else None
         if p == "guest.ipAddress":
