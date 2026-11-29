@@ -11,6 +11,14 @@ Thank you for taking the time. Bug reports, ideas and pull requests are all welc
 | Something that is broken | [An issue](https://github.com/ammar-hassoun/envmap/issues/new/choose) |
 | A security problem | A private report. See [SECURITY.md](SECURITY.md). Never a public issue |
 
+## Your first change
+
+Issues labelled
+[good first issue](https://github.com/ammar-hassoun/envmap/labels/good%20first%20issue)
+are small, checked against the code, and name the files to change and the test
+to extend. Say in the issue that you are taking one, so two people do not build
+the same thing. Ask there if anything is unclear. A question is never a bother.
+
 ## A good bug report
 
 Say what you did, what you expected and what happened instead. Add:

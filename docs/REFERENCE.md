@@ -1274,8 +1274,10 @@ is usually a system not answering, not slow code.
   to the replica that holds it. The catalogue, recordings and audit are shared.
 - **Recorded web sessions reach one host.** An application that also calls a
   second hostname does not work inside a recorded web session yet.
-- **Not in Privileged Access yet:** just-in-time access requests with approval,
-  command filtering, automatic credential rotation and break-glass access. It
+- **Not in Privileged Access yet:** command filtering, automatic credential
+  rotation and break-glass access. Access requests are approved by one person;
+  there are no multi-step approval chains. Short-lived certificates are for SSH
+  targets only. It
   also has no query console of its own; the Databases page has one.
 - **Certificate TXT records are yours to create.** This is deliberate. The zone
   that needs the record is often not one the portal holds a token for.
@@ -1283,8 +1285,8 @@ is usually a system not answering, not slow code.
   log platforms, storage devices, VPN portals and Flux are read-only. Server
   hardware and hypervisors are read-only until management is allowed on a
   connection.
-- **Single sign-on is Microsoft Entra ID only.** Generic OIDC and SAML
-  providers are not supported yet.
+- **No SAML.** Single sign-on works with Microsoft Entra ID and any OpenID
+  Connect provider.
 - **Trend history is short.** It is a rolling sample for sparklines, not a
   metrics store. Use Prometheus for retention.
 

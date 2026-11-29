@@ -10,7 +10,19 @@
 
 [Website](https://envmap.tech) · [Docs](https://envmap.tech/docs/) · [See the demo](https://envmap.tech/demo/) · [Walk the 3D city](https://envmap.tech/play/) · [Blog](https://envmap.tech/blog/) · [Discussions](https://github.com/ammar-hassoun/envmap/discussions)
 
-![The EnvMap Overview: clusters reachable, nodes ready, pods healthy and what needs attention, on one board](docs/img/overview.webp)
+![A production SSH session opened from the browser after a ticket and a reason, a runbook step pasted beside the shell, then the same session replayed and read as the commands that were typed](docs/img/pam-film.gif)
+
+*Under a minute: a recorded SSH session to a production host, a runbook beside the shell, then the replay. The password never reaches the person connecting.*
+
+**Try it on any machine with Docker, in one command:**
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/ammar-hassoun/envmap/main/deploy/compose/compose.yaml && docker compose up -d
+```
+
+Then open <http://localhost:8471>. Or [click through the demo](https://envmap.tech/demo/) with nothing to install.
+
+⭐ **If EnvMap is useful to you, star the repository.** It is how other teams find it.
 
 EnvMap reads the systems you already run and shows them together: Kubernetes clusters, the GitOps values behind them, Argo CD and Flux, pipelines, monitoring, logs, certificates, clouds, hypervisors and server hardware. It also lets a team act on what it sees, through git and through recorded sessions.
 
@@ -51,16 +63,18 @@ helm install envmap oci://ghcr.io/ammar-hassoun/devops-portal-charts/config-port
 
 Open SSH, RDP and VNC sessions from the browser. The password or key stays sealed inside EnvMap and is never shown to the person connecting. Every session is recorded from its first second.
 
-![A recorded SSH session being replayed, then read as a list of the commands that were typed](docs/img/pam-replay.gif)
-
 - Replay any session at any speed, and read an SSH session as the commands that were typed.
 - Watch a live session, take the keyboard, or end it.
 - Production targets can ask for the host's name, a ticket and a reason before a session opens.
+- Access can wait for another person's approval, for a time window and no longer.
+- SSH targets can use a certificate that EnvMap signs for each session and that expires after five minutes, so no key is stored at all.
 - Runbooks open beside the shell. A step is pasted, never run, until you press Enter.
 
 [The open-source PAM](https://envmap.tech/pam/) · [Compared with JumpServer, Teleport, Warpgate and Guacamole](https://envmap.tech/pam/compare/) · [How the recording is built](https://envmap.tech/blog/how-envmap-records-a-session/) · [How Privileged Access works](https://envmap.tech/docs/pam/overview/)
 
 ### The rest of the day job, in the same place
+
+![The EnvMap Overview: clusters reachable, nodes ready, pods healthy and what needs attention, on one board](docs/img/overview.webp)
 
 | | |
 |---|---|
@@ -78,7 +92,7 @@ Also in the box:
 - **Infrastructure**: Proxmox, vCenter and ESXi, server hardware over Redfish, cloud accounts, storage and IT spend. A preview moves a VM between Proxmox and ESXi hosts: a running Linux VM without stopping it, a powered-off VM without starting it.
 - **Ansible and Terraform**: playbooks, check runs, schedules, stacks and new virtual machines.
 - **AI clients over MCP**: connect Claude Code, Cursor or VS Code with a token that carries only its owner's permissions.
-- **Roles, MFA and audit**: roles built from permission areas, an authenticator for everyone, and a hash-chained log of every change.
+- **Roles, MFA and audit**: roles built from permission areas, an authenticator for everyone, sign-in with Microsoft Entra ID or any OpenID Connect provider, and a hash-chained log of every change.
 
 [The docs](https://envmap.tech/docs/) have one page for every screen.
 
@@ -93,8 +107,8 @@ Also in the box:
 ## What it does not do yet
 
 - **One node.** State is a SQLite database on one volume. More replicas add capacity on the same node, not survival of a node failure.
-- **Single sign-on is Microsoft Entra ID only.** Generic OIDC and SAML are not supported yet.
-- **Privileged Access** has no access requests with approval, no command filtering and no automatic credential rotation yet. Recorded web sessions need a Kubernetes cluster.
+- **No SAML.** Single sign-on works with Microsoft Entra ID and any OpenID Connect provider (Keycloak, Authentik, Okta, Google and others).
+- **Privileged Access** has no command filtering and no automatic credential rotation yet. Short-lived certificates are for SSH only. Recorded web sessions need a Kubernetes cluster.
 - **Several integrations only read**: pipelines, workflow engines, scanners, log platforms, storage devices, VPN portals and Flux.
 
 The full list is in [the reference](docs/REFERENCE.md#known-limitations).
@@ -120,7 +134,7 @@ Read [the security model](https://envmap.tech/docs/reference/security-model/). T
 - [Docs](https://envmap.tech/docs/): install, first run, and a page for every screen
 - [Reference](docs/REFERENCE.md): every feature, the data model, configuration and development
 - [Roadmap](ROADMAP.md): what is planned next
-- [Contributing](CONTRIBUTING.md): how to report a problem or send a change
+- [Contributing](CONTRIBUTING.md): how to report a problem or send a change, and [good first issues](https://github.com/ammar-hassoun/envmap/labels/good%20first%20issue) to start with
 - [Discussions](https://github.com/ammar-hassoun/envmap/discussions): questions and ideas
 
 ## Licence
