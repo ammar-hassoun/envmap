@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -69,22 +71,31 @@ func pciRemove(addr string) error {
 	return os.WriteFile(filepath.Join(pciRoot, addr, "remove"), []byte("1"), 0)
 }
 
-// letGo detaches every device that has a driver, except the ones to keep. A
-// device that is detached holds no driver state that could meet different
-// hardware after the move.
+// letGo detaches every device that has a driver, except the ones to keep, the
+// bridges that lead to them, and display controllers. A device that is
+// detached holds no driver state that could meet different hardware after the
+// move.
 func letGo(keep []string) error {
 	devs, err := pciList()
 	if err != nil {
 		return err
 	}
-	kept := map[string]bool{}
-	for _, k := range keep {
-		kept[k] = true
+	paths := map[string]string{}
+	for _, d := range devs {
+		if p, err := filepath.EvalSymlinks(filepath.Join(pciRoot, d.Addr)); err == nil {
+			paths[d.Addr] = p
+		}
 	}
+	kept := stays(keep, paths)
 	var gone []string
 	for i := len(devs) - 1; i >= 0; i-- {
 		d := devs[i]
 		if d.Driver == "" || kept[d.Addr] {
+			continue
+		}
+		cls, _ := os.ReadFile(filepath.Join(pciRoot, d.Addr, "class"))
+		if why := neverDetached(string(cls), d.Driver); why != "" {
+			fmt.Printf("left attached: %s (%s), %s\n", d.Addr, d.Driver, why)
 			continue
 		}
 		if err := pciRemove(d.Addr); err != nil && !errors.Is(err, syscall.EAGAIN) { // EAGAIN: already on its way
@@ -128,6 +139,12 @@ func refresh() error {
 				// the controller. Another maker's controller of the same kind at
 				// the same address is still theirs to drive.
 				fmt.Printf("kept %s (%s, now %s): %s drives it by its standard interface\n", d.Addr, d.Remembered, d.Live, d.Driver)
+				continue
+			}
+			cls, _ := os.ReadFile(pciRoot + "/" + d.Addr + "/class")
+			if why := neverDetached(string(cls), d.Driver); why != "" && d.Driver != "" {
+				// left attached on purpose before the move: its teardown is the danger, not the device
+				fmt.Printf("left as it is: %s (%s, now %s, %s): %s\n", d.Addr, d.Remembered, d.Live, d.Driver, why)
 				continue
 			}
 			if d.Driver != "" {
@@ -276,4 +293,195 @@ func autoKeep() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// quietSlots releases the PCIe port driver (and with it the hot-plug driver)
+// from every bridge on the way to a kept device, and turns the bridge's
+// forwarding straight back on; it returns what to undo. During the restore on
+// the new VM the slot's link drops for about a second, and a hot-plug driver
+// watching the slot takes that for an unplug and removes the kept disk
+// controller under the arriving system (real ESXi 8.0.3 hosts, 29 November
+// 2026: "pciehp: Slot(160): Card not present", then "Link Up" a second later,
+// with the root filesystem gone in between). The bridge itself stays.
+func quietSlots(keep []string) func() {
+	devs, _ := pciList()
+	paths := map[string]string{}
+	for _, d := range devs {
+		if p, err := filepath.EvalSymlinks(filepath.Join(pciRoot, d.Addr)); err == nil {
+			paths[d.Addr] = p
+		}
+	}
+	kept := map[string]bool{}
+	for _, k := range keep {
+		kept[k] = true
+	}
+	var done []string
+	// Runtime power management stays out of the way on these devices: a
+	// bridge without its driver may be put to sleep, and reading its
+	// devices' settings on arrival then waits for a power-management worker
+	// that is still frozen (real ESXi hosts, 29 November 2026: the arrival
+	// stopped there, its disk controller never reset).
+	var powered [][2]string
+	for _, a := range sortedKeys(stays(keep, paths)) {
+		pc := filepath.Join(pciRoot, a, "power", "control")
+		if was, err := os.ReadFile(pc); err == nil && strings.TrimSpace(string(was)) != "on" {
+			if os.WriteFile(pc, []byte("on"), 0o200) == nil {
+				powered = append(powered, [2]string{pc, strings.TrimSpace(string(was))})
+			}
+		}
+	}
+	for _, a := range sortedKeys(stays(keep, paths)) {
+		if kept[a] {
+			continue
+		}
+		drv, _ := os.Readlink(filepath.Join(pciRoot, a, "driver"))
+		if filepath.Base(drv) != "pcieport" {
+			continue
+		}
+		if err := os.WriteFile("/sys/bus/pci/drivers/pcieport/unbind", []byte(a), 0o200); err != nil {
+			fmt.Printf("the hot-plug driver of %s could not be released: %v\n", a, err)
+			continue
+		}
+		dmaOn(a)
+		done = append(done, a)
+	}
+	if len(done) > 0 {
+		fmt.Printf("hot-plug watch released for the move on: %s\n", strings.Join(done, ", "))
+	}
+	return func() {
+		for _, a := range done {
+			os.WriteFile("/sys/bus/pci/drivers/pcieport/bind", []byte(a), 0o200)
+		}
+		for _, w := range powered {
+			os.WriteFile(w[0], []byte(w[1]), 0o200)
+		}
+	}
+}
+
+// dmaOn turns a device's memory decoding and bus mastering on (PCI command register).
+func dmaOn(addr string) {
+	f, err := os.OpenFile(filepath.Join(pciRoot, addr, "config"), os.O_RDWR, 0)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	var c [2]byte
+	if n, _ := f.ReadAt(c[:], 4); n == 2 && c[0]&0x06 != 0x06 {
+		c[0] |= 0x06
+		f.WriteAt(c[:], 4)
+	}
+}
+
+func sortedKeys(m map[string]bool) []string {
+	var out []string
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// unloadOnly unloads one module by name and nothing else. "modprobe -r"
+// also unloads the modules it used once nothing else does: unloading the
+// VMCI socket module that way took VMware's VMCI driver with it, and that
+// driver's exit crashed the kernel (real ESXi 8.0.3 hosts, 29 November 2026).
+func unloadOnly(name string) error {
+	p, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return err
+	}
+	if _, _, e := syscall.Syscall(syscall.SYS_DELETE_MODULE, uintptr(unsafe.Pointer(p)), syscall.O_NONBLOCK, 0); e != 0 {
+		return e
+	}
+	return nil
+}
+
+// quietVMCI stops what uses VMware's VMCI device before the freeze, and
+// returns what puts it all back. A driver that went on using the old VM's
+// VMCI state spun for ever on the new one (the balloon driver in
+// vmci_write_data, real ESXi 8.0.3 hosts, 29 November 2026), so the balloon
+// and the VMCI socket modules are unloaded for the move and loaded again
+// afterwards. The VMCI driver itself always stays (see neverDetached). VMware
+// Tools hold a VMCI socket, so they are stopped for the moment of the move
+// (they are frozen during it anyway) and started again afterwards.
+func quietVMCI() func() {
+	if _, err := os.Stat("/sys/module/vmw_vmci"); err != nil {
+		return func() {}
+	}
+	var stopped, unloaded []string
+	// This program was started through VMware Tools and sits in their
+	// service's group: stopping the tools would stop it too (seen on the test
+	// host, 29 November 2026). It moves to a group of its own first.
+	if err := ownGroup(); err != nil {
+		fmt.Printf("VMCI: this program cannot leave the tools' service group (%v); the tools keep running and VMCI stays attached\n", err)
+		return func() {}
+	}
+	for _, svc := range []string{"vmtoolsd", "open-vm-tools"} {
+		if exec.Command("systemctl", "is-active", "--quiet", svc).Run() == nil &&
+			exec.Command("systemctl", "stop", svc).Run() == nil {
+			stopped = append(stopped, svc)
+		}
+	}
+	for _, m := range []string{"vmw_balloon", "vmw_vsock_vmci_transport"} {
+		if _, err := os.Stat("/sys/module/" + m); err != nil {
+			continue
+		}
+		for try := 0; try < 20; try++ { // sockets of the stopped tools close a moment later
+			if unloadOnly(m) == nil {
+				unloaded = append(unloaded, m)
+				break
+			}
+			nap(250)
+		}
+	}
+	fmt.Printf("VMCI: tools stopped %v, modules unloaded %v; the VMCI device itself stays attached\n", stopped, unloaded)
+	return func() {
+		for i := len(unloaded) - 1; i >= 0; i-- {
+			modprobeCmd(unloaded[i]).Run()
+		}
+		for _, svc := range stopped {
+			exec.Command("systemctl", "start", svc).Run()
+		}
+	}
+}
+
+// quietConsole takes the console off the frame buffer for the move, and
+// returns what puts it back. VMware's display driver refuses the memory image
+// while the console's frame buffer is shown ("Can't hibernate while 3D
+// resources are active"): on some starts every time.
+func quietConsole() func() {
+	var off []string
+	vts, _ := filepath.Glob("/sys/class/vtconsole/vtcon*")
+	for _, v := range vts {
+		name, _ := os.ReadFile(filepath.Join(v, "name"))
+		bind, _ := os.ReadFile(filepath.Join(v, "bind"))
+		if strings.Contains(string(name), "frame buffer") && strings.TrimSpace(string(bind)) == "1" {
+			if os.WriteFile(filepath.Join(v, "bind"), []byte("0"), 0o200) == nil {
+				off = append(off, v)
+			}
+		}
+	}
+	return func() {
+		for _, v := range off {
+			os.WriteFile(filepath.Join(v, "bind"), []byte("1"), 0o200)
+		}
+	}
+}
+
+// ownGroup moves this process into a control group of its own, out of the
+// systemd service it was started from, so that stopping that service leaves it
+// running. Its later children (the frozen part) start there too.
+func ownGroup() error {
+	pid := []byte(strconv.Itoa(os.Getpid()))
+	if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err == nil { // the unified hierarchy
+		d := "/sys/fs/cgroup/envmove"
+		os.Mkdir(d, 0o755)
+		return os.WriteFile(d+"/cgroup.procs", pid, 0o200)
+	}
+	d := "/sys/fs/cgroup/systemd/envmove" // systemd's own hierarchy on older systems
+	if _, err := os.Stat("/sys/fs/cgroup/systemd"); err != nil {
+		return err
+	}
+	os.Mkdir(d, 0o755)
+	return os.WriteFile(d+"/cgroup.procs", pid, 0o200)
 }

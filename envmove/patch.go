@@ -194,10 +194,16 @@ func resolveFixes(names []string, fadt []byte, s5 []byte) (*fixSet, error) {
 				fs.notes = append(fs.notes, "efioff: skipped, the call gate sits across a page boundary")
 				continue
 			}
-			// mov $EFI_ABORTED, %rax ; ret
-			stub := append(append([]byte{0x48, 0xb8}, le64(0x8000000000000015)...), 0xc3)
+			// mov $EFI_UNSUPPORTED, %rax ; ret
+			// Not EFI_ABORTED: Linux turns that into EINTR, "try again", and
+			// programs that read a firmware variable (cat, fwupd) asked again
+			// for ever, each holding the variables' lock in turn, so every
+			// other reader waited too (real ESXi 8.0.3 hosts, 29 November
+			// 2026). EFI_UNSUPPORTED is what firmware itself answers for a
+			// runtime service it does not offer: "operation not supported".
+			stub := append(append([]byte{0x48, 0xb8}, le64(0x8000000000000003)...), 0xc3)
 			fs.byPfn[p/page] = append(fs.byPfn[p/page], edit{fix: name, off: int(p % page), data: stub, keepEndbr: true})
-			fs.notes = append(fs.notes, "efioff: calls into the firmware's runtime services will return an error instead of running")
+			fs.notes = append(fs.notes, "efioff: calls into the firmware's runtime services will answer \"not supported\" instead of running (firmware variables cannot be read or written until the next restart)")
 		case "acpioff":
 			at := sym["acpi_ns_evaluate"]
 			if at == 0 {
@@ -301,7 +307,7 @@ func settleFix(putPA func(string, uint64, []byte)) string {
 		return "settle: skipped, " + err.Error()
 	}
 	defer k.close()
-	find := func(fn string) []uint64 {
+	find := func(fn string, ms byte) []uint64 {
 		s, ok := syms[fn]
 		if !ok {
 			return nil
@@ -316,19 +322,28 @@ func settleFix(putPA func(string, uint64, []byte)) string {
 		}
 		var at []uint64
 		for i := 0; i+6 <= len(code); i++ {
-			// mov $10000, %edi ; call ...
-			if code[i] == 0xbf && code[i+1] == 0x10 && code[i+2] == 0x27 && code[i+3] == 0 && code[i+4] == 0 && code[i+5] == 0xe8 {
+			// mov $10000, %edi ; call ...   (or mov $50, %edi, as a move before this one left it)
+			lo, hi := byte(0x10), byte(0x27)
+			if ms != 0 {
+				lo, hi = ms, 0
+			}
+			if code[i] == 0xbf && code[i+1] == lo && code[i+2] == hi && code[i+3] == 0 && code[i+4] == 0 && code[i+5] == 0xe8 {
 				at = append(at, s.addr+uint64(i)+1)
 			}
 		}
 		return at
 	}
-	where, at := "the reset path user-space requests take", find("scsi_ioctl_reset")
+	where, at := "the reset path user-space requests take", find("scsi_ioctl_reset", 0)
 	if len(at) == 0 {
 		where = "the SCSI reset helpers (error handling included)"
-		at = append(find("scsi_try_host_reset"), find("scsi_try_bus_reset")...)
+		at = append(find("scsi_try_host_reset", 0), find("scsi_try_bus_reset", 0)...)
 	}
 	if len(at) == 0 {
+		// a system moved before carries the shortened wait with it: the
+		// change lives in its memory until its next restart
+		if len(find("scsi_ioctl_reset", 50))+len(find("scsi_try_host_reset", 50))+len(find("scsi_try_bus_reset", 50)) > 0 {
+			return "settle: the wait after a controller reset is 50 ms already (a move before this one shortened it)"
+		}
 		return "settle: skipped, the settle time was not found in this kernel's SCSI code; the first disk access after the move may wait ten seconds"
 	}
 	pas := make([]uint64, len(at))

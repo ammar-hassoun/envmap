@@ -139,10 +139,14 @@ type bootConfig struct {
 // moving system's own kernel, which ends this watch with everything else; it
 // can only be found open by a receiver started afresh after a failed arrival.
 func bringBack(addr, token string, say func(string, ...any)) {
+	tries := 0
 	for {
 		time.Sleep(3 * time.Second)
 		c, err := net.DialTimeout("tcp4", addr, 2*time.Second)
 		if err != nil {
+			if tries++; tries%10 == 1 {
+				say("the moving system's verdict port %s does not answer: %v", addr, err)
+			}
 			continue
 		}
 		c.SetDeadline(time.Now().Add(10 * time.Second))
@@ -270,6 +274,7 @@ func bootInit() {
 			cmdline += " acpi_rsdp=" + rsdp
 		}
 		here, _ := readMemmap()
+		here = withLonePages(here, say)
 		ln.Close()
 		// Every device this kernel used is stopped and reset before the next
 		// kernel takes over: a card still busy when kexec jumps can write into
@@ -549,7 +554,10 @@ func startReceiver(boot, token, initrd, extra, to string) error {
 	if err != nil {
 		return err
 	}
-	cmdline := "rdinit=/envmove envmove.role=rx envmove.port=" + port + " console=ttyS0,115200 console=tty0 " + extra
+	// no_console_suspend: what this kernel says while it hands the machine to
+	// the arriving system stays on the console; otherwise a hand-over that
+	// fails is silent from "Suspending console(s)" on (real ESXi hosts).
+	cmdline := "rdinit=/envmove envmove.role=rx envmove.port=" + port + " console=ttyS0,115200 console=tty0 no_console_suspend " + extra
 	_ = host
 	fmt.Println("receiver: handing this system's kernel to the generic receiver at", boot)
 	// The target may still be starting: try for a while before giving up.
@@ -661,4 +669,22 @@ func cpioNewc(name string, mode uint32, data []byte) []byte {
 	entry(1, name, mode, data)
 	entry(2, "TRAILER!!!", 0, nil)
 	return b
+}
+
+// withLonePages gives the next kernel the firmware's lone NVS pages as memory
+// (see lonePages) and says which.
+func withLonePages(m []region, say func(string, ...any)) []region {
+	sp := make([]span, len(m))
+	for i, r := range m {
+		sp[i] = span{r.Start, r.End, r.Type}
+	}
+	out, changed := lonePages(sp)
+	for _, c := range changed {
+		say("memory: the firmware's page at %#x is given to the moving system as memory (its ACPI and runtime services are not called there)", c.Start)
+	}
+	res := make([]region, len(out))
+	for i, r := range out {
+		res[i] = region{r.Start, r.End, r.Kind}
+	}
+	return res
 }

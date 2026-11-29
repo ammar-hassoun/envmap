@@ -109,6 +109,14 @@ type presend struct {
 	tableF       *os.File
 	table        []byte // 16 bytes per page frame: the fingerprint of what the receiver holds (0 = nothing)
 	sent         uint64
+	// The receiver keeps what is sent ahead in its memory until the image
+	// arrives, and the kernel then needs room for the image as well. On a new
+	// VM with the same memory as the old one, a system using more than about
+	// half of it did not fit: the receiver ran out of memory while the image
+	// crossed (real ESXi 8.0.3 hosts, 29 November 2026: 1.1 GiB sent ahead to
+	// a 2 GiB VM). So at most `budget` pages the receiver does not hold yet are
+	// sent ahead; the rest crosses while frozen.
+	held, budget, heldBack uint64
 }
 
 // sendAhead sends the memory to the receiver while the system runs, pass after
@@ -132,6 +140,11 @@ func sendAhead(to string) (*presend, error) {
 		k.close()
 		return nil, errors.New("the kernel's view of itself shows no memory")
 	}
+	var ram uint64
+	for _, r := range p.ranges {
+		ram += r.size / page
+	}
+	p.budget = ram * 30 / 100
 	var seed [16]byte
 	if _, err := rand.Read(seed[:]); err != nil {
 		k.close()
@@ -169,6 +182,10 @@ func sendAhead(to string) (*presend, error) {
 			return nil, err
 		}
 		fmt.Printf("memory: pass %d sent %d MiB of pages new or changed, in %.1f s\n", pass, changed*page>>20, time.Since(t0).Seconds())
+		if p.heldBack > 0 {
+			fmt.Printf("memory: %d MiB held back, to leave the receiver room for the image; it crosses while frozen\n", p.heldBack*page>>20)
+			p.heldBack = 0
+		}
 		if changed*page < 16<<20 || pass >= 8 {
 			break
 		}
@@ -243,6 +260,14 @@ func (p *presend) pass() (uint64, error) {
 				t := p.table[pfn*16:]
 				if le.Uint64(t) == a && le.Uint64(t[8:]) == b {
 					continue
+				}
+				if fresh := le.Uint64(t) == 0 && le.Uint64(t[8:]) == 0; fresh && !zero {
+					// a page the receiver would have to keep in addition: within the budget only
+					if p.held >= p.budget {
+						p.heldBack++
+						continue
+					}
+					p.held++
 				}
 				le.PutUint64(t, a)
 				le.PutUint64(t[8:], b)

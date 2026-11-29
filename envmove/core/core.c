@@ -136,6 +136,7 @@ int memcmp(const void *x, const void *y, u64 n)
 
 /* --------------------------------------------------------------------- strings */
 
+static int strstr_(const char *h, const char *n);
 static u64 slen(const char *s)
 {
 	u64 n = 0;
@@ -229,8 +230,24 @@ static long unhex(const char *s, u8 *out, u64 max)
 static char obuf[8192];
 static int olen;
 
+/* Every message also goes to the kernel's log, so it reaches the console as it
+ * is written: while the system is frozen nothing reads this program's output,
+ * and a system that never thaws never showed what it said (real ESXi hosts,
+ * 29 November 2026). -1 until opened. */
+static int kmsg = -1;
+
 static void oflush(void)
 {
+	if (kmsg >= 0 && olen > 0) {
+		static char kb[600];
+		int n = 0;
+		const char *pre = "<5>envmove-core: ";
+		for (const char *q = pre; *q && n < (int)sizeof kb - 1; q++)
+			kb[n++] = *q;
+		for (int i = 0; i < olen && n < (int)sizeof kb - 1; i++)
+			kb[n++] = obuf[i];
+		swrite(kmsg, kb, (u64)n);
+	}
 	int o = 0;
 	while (o < olen) {
 		long k = swrite(1, obuf + o, (u64)(olen - o));
@@ -340,6 +357,18 @@ static void pr(const char *f, ...)
 	}
 	va_end(ap);
 	oflush();
+}
+
+static int strstr_(const char *h, const char *n)
+{
+	for (; *h; h++) {
+		const char *a = h, *b = n;
+		while (*a && *b && *a == *b)
+			a++, b++;
+		if (!*b)
+			return 1;
+	}
+	return 0;
 }
 
 /* ----------------------------------------------------------------------- arena */
@@ -656,12 +685,64 @@ static int inlist(const char *s, char **v, int n)
 	return 0;
 }
 
-/* letgo detaches every device that has a driver, except the ones to keep, and
- * waits until they are really gone. Kernels before 3.14 remove a PCI device
+/* behindof says whether the device at `addr` is on the way to a kept device:
+ * a bridge whose removal would take that device with it. On VMware the disk
+ * controller the system keeps sits behind a root port (00:15.0, bus 03); a
+ * "let go" that removed the port removed the controller and the root
+ * filesystem with it (real ESXi 8.0.3 hosts, 29 November 2026). */
+static int behindof(const char *addr, char **keep, int nkeep)
+{
+	u64 la = slen(addr);
+	for (int k = 0; k < nkeep; k++) {
+		char p[256], lk[256];
+		long n = rlink(join(p, sizeof p, PCIROOT "/", keep[k], 0, 0), lk, sizeof lk);
+		for (long i = 0; n > 0 && i + (long)la < n; i++)
+			if (lk[i] == '/' && memcmp(lk + i + 1, addr, la) == 0 && lk[i + 1 + la] == '/')
+				return 1;
+	}
+	return 0;
+}
+
+/* display: a display controller is never detached. VMware's display driver
+ * takes the kernel down when it is unloaded (vmw_du_cleanup, AlmaLinux 10.2,
+ * 29 November 2026), and a console holds nothing a move must carry over. */
+static int display(const char *addr, const char *drv)
+{
+	/* VMware's VMCI driver goes down the same way (qp_guest_endpoint_destroy),
+	 * even with nothing using it: a source crashed so in the middle of a move
+	 * (real ESXi 8.0.3 hosts, 29 November 2026). It is never detached. */
+	if (seq(drv, "vmwgfx") || seq(drv, "vmw_vmci"))
+		return 1;
+	char p[256], c[32];
+	if (readfile(join(p, sizeof p, PCIROOT "/", addr, "/class", 0), c, sizeof c) <= 0)
+		return 0;
+	const char *v = spre(c, "0x") ? c + 2 : c;
+	return v[0] == '0' && v[1] == '3';
+}
+
+/* letgo detaches every device that has a driver, except the ones to keep, the
+ * bridges on the way to them and display controllers, and waits until they are
+ * really gone. Kernels before 3.14 remove a PCI device
  * later, in a worker, and answer "try again" to a second request for one whose
  * removal is already on its way; the memory image must not be taken with a
  * device half removed. */
-static long letgo(char **keep, int nkeep)
+static long letgo_(char **keep, int nkeep, int keepself);
+static long letgo(char **keep, int nkeep) { return letgo_(keep, nkeep, 1); }
+
+/* bridgesonly: the receiver's last let-go before the system arrives. Every
+ * device goes, so that no driver of this machine's kernel still drives it,
+ * the kept disk controllers included; the bridges that lead to those stay. A
+ * bridge that is detached stops passing its devices' memory requests on, and
+ * the arriving system's kept controller behind it could no longer reach
+ * memory (real ESXi 8.0.3 hosts, 29 November 2026: the arriving system spun
+ * at once; the lab's machines had no bridge there). */
+static long bridgesonly(char **keep, int nkeep) { return letgo_(keep, nkeep, 1); }
+/* (Released by its driver instead, the kept controller's hot-plug slot still
+ * reported no card for a moment on arrival, and the arriving system dropped
+ * its disk: left entirely alone, idle after the last sync, it is reset by the
+ * arriving system as its first act.) */
+
+static long letgo_(char **keep, int nkeep, int keepself)
 {
 	u64 mark = atop;
 	struct pcidev *d;
@@ -672,8 +753,35 @@ static long letgo(char **keep, int nkeep)
 	char **gone = alloc(sizeof(char *) * (u64)(n ? n : 1));
 	int ng = 0;
 	for (int i = n - 1; i >= 0; i--) {
-		if (!d[i].drv[0] || inlist(d[i].addr, keep, nkeep))
+		if (!d[i].drv[0] || (keepself && inlist(d[i].addr, keep, nkeep)) || behindof(d[i].addr, keep, nkeep))
 			continue;
+		if (display(d[i].addr, d[i].drv)) {
+			pr("left attached: %s (%s): its driver cannot be unloaded safely\n", d[i].addr, d[i].drv);
+			continue;
+		}
+		if (!keepself && inlist(d[i].addr, keep, nkeep)) {
+			/* A device the arriving system keeps is released by this kernel's
+			 * driver, which stops it, and stays in the machine. Removed, it
+			 * was taken out of the VM: on VMware it sits in a hot-plug slot,
+			 * and a device removed from under a bridge that stays is an unplug
+			 * (real ESXi 8.0.3 hosts, 29 November 2026: the arriving system
+			 * found no disk controller, and the new VM had none either). */
+			char up[256];
+			long r = writefile(join(up, sizeof up, PCIROOT "/", d[i].addr, "/driver/unbind", 0), d[i].addr);
+			if (r < 0) {
+				pr("envmove: %s (%s): release: %e\n", d[i].addr, d[i].drv, r);
+				atop = mark;
+				return r;
+			}
+			char item[96];
+			join(item, sizeof item, m ? ", " : "", d[i].addr, " ", d[i].drv);
+			for (const char *q = item; *q && m + 1 < sizeof msg; q++)
+				msg[m++] = *q;
+			for (const char *q = " (released, kept)"; *q && m + 1 < sizeof msg; q++)
+				msg[m++] = *q;
+			msg[m] = 0;
+			continue;
+		}
 		long r = pciremove(d[i].addr);
 		if (r < 0 && r != -11) { /* EAGAIN: its removal is already on its way */
 			pr("envmove: %s (%s): %e\n", d[i].addr, d[i].drv, r);
@@ -733,6 +841,11 @@ static long refresh(void)
 			pr("kept %s (%s, now %s): %s drives it by its standard interface\n", d[i].addr, d[i].rem, d[i].live, d[i].drv);
 			continue;
 		}
+		if (d[i].drv[0] && display(d[i].addr, d[i].drv)) {
+			/* left attached on purpose before the move: its teardown is the danger, not the device */
+			pr("left as it is: %s (%s, now %s, %s)\n", d[i].addr, d[i].rem, d[i].live, d[i].drv);
+			continue;
+		}
 		if (d[i].drv[0]) {
 			pr("refresh: %s changed from %s to %s while %s is still attached; detach it before the move\n",
 			   d[i].addr, d[i].rem, d[i].live, d[i].drv);
@@ -764,6 +877,7 @@ static void kick(void)
 	for (int i = 0; i < nh; i++) {
 		char p[256], disk[64] = "";
 		char **tg;
+		char sg[64] = "";
 		int nt = dirlist(join(p, sizeof p, "/sys/class/scsi_host/", hosts[i], "/device", 0), &tg);
 		for (int t = 0; t < nt && !disk[0]; t++) {
 			if (!spre(tg[t], "target"))
@@ -775,15 +889,24 @@ static void kick(void)
 				char bp[320];
 				char **bl;
 				join(bp, sizeof bp, tp, "/", lu[l], "/block");
-				if (dirlist(bp, &bl) > 0)
+				if (dirlist(bp, &bl) > 0) {
 					scpy(disk, bl[0], sizeof disk);
+					/* its generic device: opening it sends nothing to the disk */
+					join(bp, sizeof bp, tp, "/", lu[l], "/scsi_generic");
+					if (dirlist(bp, &bl) > 0)
+						scpy(sg, bl[0], sizeof sg);
+				}
 			}
 		}
 		if (!disk[0])
 			continue;
 		char drv[64];
 		readfile(join(p, sizeof p, "/sys/class/scsi_host/", hosts[i], "/proc_name", 0), drv, sizeof drv);
-		long fd = sopen(join(p, sizeof p, "/dev/", disk, 0, 0), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		/* Opening the disk itself can wait for the disk, which waits for this
+		 * reset (real ESXi hosts, 29 November 2026: the arrival stopped
+		 * there); the generic device does not. */
+		pr("%s (%s, %s): resetting through %s\n", hosts[i], drv, disk, sg[0] ? sg : disk);
+		long fd = sopen(join(p, sizeof p, "/dev/", sg[0] ? sg : disk, 0, 0), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 		if (fd < 0) {
 			pr("%s (%s, %s): cannot open: %e\n", hosts[i], drv, disk, fd);
 			continue;
@@ -1031,6 +1154,11 @@ struct cdisk {
 	u32 tlen[128];
 };
 static struct cdisk cd[16];
+/* Each tracer's unread end: less than one record, kept between looks. It
+ * lives here, not in the arena, because dpass hands the arena back after every
+ * round. */
+#define TAILMAX 1024
+static u8 tailbuf[16][128][TAILMAX];
 static int ncd;
 
 /* ---------------------------------------------------------------- the plan */
@@ -1068,6 +1196,8 @@ static struct {
 	int hasafter;
 	char *stay[64];
 	int nstay;
+	u64 rmlo[16], rmhi[16]; /* sender: page frames taken out of use, left out of the image */
+	int nrm;
 	struct patch *patch;
 	int npatch;
 	struct mapping maps[32];
@@ -1165,6 +1295,9 @@ static int readplan(int fd)
 			P.hasafter = 1;
 		} else if (seq(w, "dropmod") && P.ndropmod < 4) {
 			scpy(P.dropmod[P.ndropmod++], field(&s), 32);
+		} else if (seq(w, "removed") && P.nrm < 16) {
+			P.rmlo[P.nrm] = pnum(field(&s));
+			P.rmhi[P.nrm++] = pnum(field(&s));
 		} else if (seq(w, "stay") && P.nstay < 64) {
 			P.stay[P.nstay++] = sdup(field(&s));
 		} else if (seq(w, "patch")) {
@@ -1244,8 +1377,9 @@ static int readplan(int fd)
 			char *h = field(&s);
 			for (int i = 0; i < ncd; i++)
 				if ((u64)cd[i].idx == di && cpu < 128) {
-					cd[i].tail[cpu] = alloc(slen(h) / 2 + 1);
-					cd[i].tlen[cpu] = (u32)unhex(h, cd[i].tail[cpu], slen(h) / 2);
+					long got = slen(h) / 2 <= TAILMAX ? unhex(h, tailbuf[i][cpu], TAILMAX) : -1;
+					cd[i].tail[cpu] = tailbuf[i][cpu];
+					cd[i].tlen[cpu] = got > 0 ? (u32)got : 0;
 				}
 		} else if (seq(w, "presend")) {
 			P.pre = (int)pnum(field(&s));
@@ -1577,10 +1711,17 @@ static int dopen(void)
 	return 0;
 }
 
-/* ddrain collects the places written since the last look. */
+/* ddrain collects the places written since the last look.
+ *
+ * Each read of a tracer is taken apart as it comes, with what was left of the
+ * one before in front of it. It used to put every read behind all the ones
+ * before it in a new piece of the arena, which grows with the square of what
+ * the tracer holds: on a real ESXi host the frozen part ran out of its 12 MiB
+ * right after the image was taken (29 November 2026). */
 static long ddrain(struct ext **out)
 {
 	static u8 rb[1 << 20];
+	static u8 wb[(1 << 20) + TAILMAX];
 	u64 cap = 4096, n = 0;
 	struct ext *e = alloc(sizeof(struct ext) * cap);
 	for (int i = 0; i < ncd; i++) {
@@ -1595,41 +1736,44 @@ static long ddrain(struct ext **out)
 					continue;
 				if (k <= 0)
 					break;
-				u8 *t = alloc(cd[i].tlen[c] + (u64)k);
-				memcpy(t, cd[i].tail[c], cd[i].tlen[c]);
-				memcpy(t + cd[i].tlen[c], rb, (u64)k);
-				cd[i].tail[c] = t;
-				cd[i].tlen[c] += (u32)k;
-			}
-			u8 *b = cd[i].tail[c];
-			u32 len = cd[i].tlen[c], o = 0;
-			while (len - o >= 48) {
-				if ((*(u32 *)(b + o) & 0xffffff00) != 0x65617400) {
-					pr("envmove: disk copy: the write tracer of %s returned something unreadable\n", cd[i].name);
+				u32 tl = cd[i].tlen[c];
+				memcpy(wb, cd[i].tail[c], tl);
+				memcpy(wb + tl, rb, (u64)k);
+				u8 *b = wb;
+				u32 len = tl + (u32)k, o = 0;
+				while (len - o >= 48) {
+					if ((*(u32 *)(b + o) & 0xffffff00) != 0x65617400) {
+						pr("envmove: disk copy: the write tracer of %s returned something unreadable\n", cd[i].name);
+						return -5;
+					}
+					u32 pdu = *(u16 *)(b + o + 46);
+					if (len - o < 48 + pdu)
+						break;
+					u32 action = *(u32 *)(b + o + 28), bytes = *(u32 *)(b + o + 24);
+					u32 cat = action >> 16;
+					if ((cat & (1 << 1 | 1 << 13)) && !(cat & (1 << 10)) && bytes) {
+						if (n == cap) {
+							struct ext *w = alloc(sizeof(struct ext) * cap * 2);
+							memcpy(w, e, sizeof(struct ext) * cap);
+							e = w;
+							cap *= 2;
+						}
+						u64 st = *(u64 *)(b + o + 16) * 512;
+						e[n].disk = (u64)i;
+						e[n].start = st & ~4095UL;
+						e[n].end = (st + bytes + 4095) & ~4095UL;
+						n++;
+					}
+					o += 48 + pdu;
+				}
+				if (len - o > TAILMAX) {
+					pr("envmove: disk copy: a record of the write tracer of %s is larger than expected\n", cd[i].name);
 					return -5;
 				}
-				u32 pdu = *(u16 *)(b + o + 46);
-				if (len - o < 48 + pdu)
-					break;
-				u32 action = *(u32 *)(b + o + 28), bytes = *(u32 *)(b + o + 24);
-				u32 cat = action >> 16;
-				if ((cat & (1 << 1 | 1 << 13)) && !(cat & (1 << 10)) && bytes) {
-					if (n == cap) {
-						struct ext *w = alloc(sizeof(struct ext) * cap * 2);
-						memcpy(w, e, sizeof(struct ext) * cap);
-						e = w;
-						cap *= 2;
-					}
-					u64 st = *(u64 *)(b + o + 16) * 512;
-					e[n].disk = (u64)i;
-					e[n].start = st & ~4095UL;
-					e[n].end = (st + bytes + 4095) & ~4095UL;
-					n++;
-				}
-				o += 48 + pdu;
+				memcpy(tailbuf[i][c], b + o, len - o);
+				cd[i].tail[c] = tailbuf[i][c];
+				cd[i].tlen[c] = len - o;
 			}
-			cd[i].tail[c] = b + o;
-			cd[i].tlen[c] = len - o;
 		}
 		char p[256], v[32];
 		if (cd[i].devfd < 0)
@@ -1939,6 +2083,44 @@ static void loaddrivers(char **envp)
  * time, and the whole system is still frozen. */
 static long kickpid;
 
+/* dmaon turns memory access and bus mastering back on for a kept device:
+ * the receiver's driver turned them off when it released the device, and the
+ * arriving system's driver, which never stopped believing in it, does not turn
+ * them on again. */
+static void dmaon(const char *addr)
+{
+	char p[256];
+	long fd = sopen(join(p, sizeof p, PCIROOT "/", addr, "/config", 0), O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		pr("%s: its settings cannot be opened: %e\n", addr, fd);
+		return;
+	}
+	u8 c[2];
+	if (spread((int)fd, c, 2, 4) == 2) {
+		u8 was = c[0];
+		c[0] |= 0x06; /* memory space, bus master */
+		if (c[0] != was) {
+			long r = sys6(18, fd, (long)c, 2, 4, 0, 0); /* pwrite64 */
+			pr("%s: memory access and bus mastering on again%s\n", addr, r == 2 ? "" : " (refused)");
+		}
+	}
+	sclose((int)fd);
+}
+
+/* answers says whether the device at addr answers its configuration space
+ * (all ones while its link is down). */
+static int answers(const char *addr)
+{
+	char p[256];
+	u8 v[2];
+	long fd = sopen(join(p, sizeof p, PCIROOT "/", addr, "/config", 0), O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	long k = spread((int)fd, v, 2, 0);
+	sclose((int)fd);
+	return k == 2 && !(v[0] == 0xff && v[1] == 0xff);
+}
+
 static void kickaside(void)
 {
 	long pid = SYS(NR_fork, 0, 0, 0);
@@ -1953,6 +2135,19 @@ static void kickaside(void)
 		if (null >= 0) {
 			SYS(NR_dup3, null, 1, 0);
 			SYS(NR_dup3, null, 2, 0);
+		}
+		/* The kept controllers' links come back a moment after the restore.
+		 * Here, beside the main process: reading a device's settings can wait
+		 * for the kernel's worker threads, which stay frozen until the main
+		 * process lets go of the image (a wait there stopped the arrival
+		 * outright, real ESXi hosts, 29 November 2026). */
+		for (int i = 0; i < P.nstay; i++) {
+			int w = 0;
+			pr("waiting for %s to answer\n", P.stay[i]);
+			while (!answers(P.stay[i]) && w++ < 100)
+				nap(100);
+			pr("%s %s after %d ms\n", P.stay[i], w > 100 ? "still does not answer" : "answers", w * 100);
+			dmaon(P.stay[i]);
 		}
 		kick();
 		sexit(0);
@@ -1999,6 +2194,55 @@ static void findcard(int s, const struct netid *c)
 		pr("network: %s came up as %s and was given its old name %s\n", mac, name, c->name);
 }
 
+/* netlook: what a card shows (state, carrier, packets each way) and what
+ * the kernel knows of its neighbours: said when the old copy cannot be
+ * reached, so the cause can be read in the log. */
+static void netlook(const char *name, const char *when)
+{
+	char path[96], st[24], ca[8], tx[24], rx[24];
+	const char *f[4] = {"operstate", "carrier", "statistics/tx_packets", "statistics/rx_packets"};
+	char *o[4] = {st, ca, tx, rx};
+	u64 sz[4] = {sizeof st, sizeof ca, sizeof tx, sizeof rx};
+	for (int i = 0; i < 4; i++) {
+		scpy(path, "/sys/class/net/", sizeof path);
+		u64 n = slen(path);
+		scpy(path + n, name, sizeof path - n);
+		n = slen(path);
+		scpy(path + n, "/", sizeof path - n);
+		n = slen(path);
+		scpy(path + n, f[i], sizeof path - n);
+		if (readfile(path, o[i], sz[i]) < 0)
+			scpy(o[i], "?", sz[i]);
+	}
+	pr("OLD COPY: %s, card %s: state %s, carrier %s, %s packets out, %s in\n", when, name, st, ca, tx, rx);
+	static char snmp[4096];
+	if (readfile("/proc/net/snmp", snmp, sizeof snmp) > 0) {
+		/* the second Icmp: line and the second Tcp: line hold the numbers */
+		char *ln = snmp;
+		int ic = 0, tc = 0;
+		while (*ln) {
+			char *e = ln;
+			while (*e && *e != '\n')
+				e++;
+			char keep = *e;
+			*e = 0;
+			if (ln[0] == 'I' && ln[1] == 'c' && ln[2] == 'm' && ln[3] == 'p' && ln[4] == ':' && ++ic == 2)
+				pr("OLD COPY: icmp (in msgs, in errors, csum, dest unreach, ...): %s\n", ln + 5);
+			if (ln[0] == 'T' && ln[1] == 'c' && ln[2] == 'p' && ln[3] == ':' && ++tc == 2)
+				pr("OLD COPY: tcp (rto alg/min/max, maxconn, active opens, passive, attempt fails, ...): %s\n", ln + 4);
+			*e = keep;
+			ln = *e ? e + 1 : e;
+		}
+	}
+	static char arp[1024];
+	if (readfile("/proc/net/arp", arp, sizeof arp) > 0) {
+		for (char *c = arp; *c; c++)
+			if (*c == '\n')
+				*c = ';';
+		pr("OLD COPY: neighbours: %s\n", arp);
+	}
+}
+
 /* tellold: the system runs here now, so the copy left behind, frozen and
  * waiting for its verdict, is told to power off. Over this machine's own
  * transfer card, configured for this alone and taken down again, while every
@@ -2016,6 +2260,27 @@ static void tellold(int s)
 	}
 	struct netid c = P.after;
 	u8 none[4] = {0, 0, 0, 0};
+	/* The restored system is the old copy: it still holds the old copy's own
+	 * transfer address on the card it sent the image from. A call to that
+	 * address stays inside this machine and never reaches the old copy (run
+	 * 25, real ESXi 8.0.3 hosts, 29 November 2026: the old copy waited on its
+	 * verdict port and no call came). That address goes first. */
+	for (int i = 1; i <= 256; i++) {
+		char n[16];
+		u8 r[40];
+		if (!ifnameat(s, i, n) || seq(n, "lo") || seq(n, name))
+			continue;
+		memset(r, 0, sizeof r);
+		scpy((char *)r, n, 16);
+		if (sioctl(s, 0x8915, r) < 0 || memcmp(r + 20, P.id.ip, 4) != 0) /* SIOCGIFADDR */
+			continue;
+		long e = ifset(s, n, 0x8916, none);
+		if (e < 0)
+			pr("OLD COPY: the old copy's transfer address is still on %s here and could not be taken off: %e\n", n, e);
+		else
+			pr("OLD COPY: the old copy's transfer address was still on %s here; taken off\n", n);
+		ifflags_down(s, n);
+	}
 	memcpy(c.gw, none, 4); /* a route to the old copy alone, never a default route */
 	long r = ifconfigure(s, name, &c);
 	if (r < 0) {
@@ -2024,6 +2289,22 @@ static void tellold(int s)
 	}
 	if (P.after.gw[0] | P.after.gw[1] | P.after.gw[2] | P.after.gw[3])
 		routehost(s, P.id.ip, P.after.gw, 1);
+	{
+		/* a card just started sends nothing until the kernel has seen its
+		 * link come up: wait for that (at most ten seconds) */
+		char path[64], st[16];
+		scpy(path, "/sys/class/net/", sizeof path);
+		u64 n = slen(path);
+		scpy(path + n, name, sizeof path - n);
+		n = slen(path);
+		scpy(path + n, "/operstate", sizeof path - n);
+		for (int i = 0; i < 100; i++) {
+			if (readfile(path, st, sizeof st) > 0 && seq(st, "up"))
+				break;
+			nap(100);
+		}
+		netlook(name, "before the call");
+	}
 	char line[160];
 	u64 tl = slen(P.vtoken);
 	if (tl + 6 > sizeof line) {
@@ -2033,6 +2314,8 @@ static void tellold(int s)
 	memcpy(line, P.vtoken, tl);
 	memcpy(line + tl, " die\n", 5);
 	int told = 0;
+	long lasterr = 0;
+	unsigned ncalls = 0;
 	u64 t0 = now_ms();
 	while (!told && now_ms() - t0 < 30000) {
 		long t = SYS(NR_socket, 2, 1, 0);
@@ -2041,7 +2324,14 @@ static void tellold(int s)
 		*(u16 *)sa = 2;
 		sa[2] = (u8)(P.vport >> 8), sa[3] = (u8)P.vport;
 		memcpy(sa + 4, P.id.ip, 4);
-		if (t >= 0 && SYS(NR_connect, t, sa, 16) == 0 && wrall((int)t, (const u8 *)line, tl + 5) >= 0) {
+		long ce = t >= 0 ? SYS(NR_connect, t, sa, 16) : t;
+		if (ce != lasterr || !ncalls)
+			ce ? pr("OLD COPY: call %u at %U ms: %e\n", (unsigned)ncalls, now_ms() - t0, ce)
+			   : pr("OLD COPY: call %u at %U ms: connected\n", (unsigned)ncalls, now_ms() - t0);
+		ncalls++;
+		if (ce < 0)
+			lasterr = ce;
+		if (ce == 0 && wrall((int)t, (const u8 *)line, tl + 5) >= 0) {
 			char ans[16];
 			int got = 0;
 			struct {
@@ -2066,6 +2356,10 @@ static void tellold(int s)
 			nap(500);
 	}
 	if (!told)
+		netlook(name, "after 30 s of calls");
+	if (!told && lasterr)
+		pr("OLD COPY: not reached over the transfer network (%e); it stays frozen until it is powered off from outside\n", lasterr);
+	else if (!told)
 		pr("OLD COPY: not reached over the transfer network; it stays frozen until it is powered off from outside\n");
 	if (P.after.gw[0] | P.after.gw[1] | P.after.gw[2] | P.after.gw[3])
 		routehost(s, P.id.ip, P.after.gw, 0);
@@ -2075,15 +2369,53 @@ static void tellold(int s)
 
 static int arrive(char **envp)
 {
+	/* First of all, before even a message: writing one may need a page of
+	 * memory, and none is free until the memory set aside for the image is
+	 * let go (the arrival stopped at its first message, real ESXi hosts). */
+	sioctl(SNAP, SNAP_FREE, 0);
+	/* This program's output is the engine's log file, on the system's own
+	 * disk, and the disk does not work until its controller is reset below:
+	 * a write there held the arrival up for good (real ESXi hosts, 29
+	 * November 2026). Until the disk works, messages go to the kernel's log
+	 * only; the output is put back before the system thaws. */
+	long saved1 = SYS(32, 1, 0, 0); /* dup(1) */
+	long nul = sopen("/dev/null", O_WRONLY | O_CLOEXEC);
+	if (nul >= 0) {
+		SYS(NR_dup3, nul, 1, 0);
+		sclose((int)nul);
+	}
+	/* The console goes back on the screen at once (the Go part took it off
+	 * the frame buffer for the image): what the arrival says is seen there. */
+	{
+		char **vt;
+		int nv = dirlist("/sys/class/vtconsole", &vt);
+		for (int i = 0; i < nv; i++) {
+			char p[128], nm[64], bd[8];
+			join(p, sizeof p, "/sys/class/vtconsole/", vt[i], "/name", 0);
+			if (readfile(p, nm, sizeof nm) <= 0 || !strstr_(nm, "frame buffer"))
+				continue;
+			join(p, sizeof p, "/sys/class/vtconsole/", vt[i], "/bind", 0);
+			if (readfile(p, bd, sizeof bd) > 0 && bd[0] == '0')
+				writefile(p, "1");
+		}
+	}
 	pr("arrived on the other machine; everything else is still frozen\n");
-	if (P.dconn >= 0)
-		sclose(P.dconn); /* that connection lived on the machine that was left */
-	kickaside();
+	if (P.dconn >= 0) {
+		/* that connection lived on the machine that was left: dropped at once */
+		int lg[2] = {1, 0};
+		sys6(54, P.dconn, 1, 13, (long)lg, 8, 0); /* SO_LINGER {on, 0 s} */
+		sclose(P.dconn);
+	}
+	pr("arrival: resetting the kept disk controllers\n");
 	/* The kernel froze its own worker threads for the snapshot and they are
 	 * still frozen. Mounting XFS and setting up new devices needs them. Letting
 	 * go of the image memory is the kernel's own way to wake them while every
-	 * program stays frozen. */
-	sioctl(SNAP, SNAP_FREE, 0);
+	 * program stays frozen. It comes first: until then the memory the kernel
+	 * set aside to build the image on the old machine is still taken, and the
+	 * reset helper below could not even be started (real ESXi hosts, 29
+	 * November 2026: the arrival stopped at its first step, with no memory to
+	 * spare and the threads that free some still frozen). Done above, first. */
+	kickaside();
 	refresh();
 	if (P.nleaves || P.nmaps || P.nmounts)
 		release();
@@ -2114,6 +2446,10 @@ static int arrive(char **envp)
 		if (SYS(NR_wait4, kickpid, &st, 1) == kickpid) /* WNOHANG */
 			break;
 		nap(100);
+	}
+	if (saved1 >= 0) {
+		SYS(NR_dup3, saved1, 1, 0);
+		sclose((int)saved1);
 	}
 	long r = sioctl(SNAP, SNAP_UNFREEZE, 0);
 	if (r < 0) {
@@ -2190,10 +2526,26 @@ static int leave(char **envp)
 
 	int onsource = 0;
 	r = sioctl(SNAP, SNAP_CREATE_IMAGE, &onsource);
+	/* A driver may refuse for a moment: VMware's display driver does while
+	 * the console is being drawn ("Can't hibernate while 3D resources are
+	 * active", real ESXi hosts, 29 November 2026). Asked again, still frozen. */
+	for (int t = 0; r == -16 && t < 10; t++) {
+		pr("the kernel could not take the memory image yet (a driver is busy); asking again\n");
+		nap(300);
+		onsource = 0;
+		r = sioctl(SNAP, SNAP_CREATE_IMAGE, &onsource);
+	}
 	if (r < 0) {
 		back();
 		sioctl(SNAP, SNAP_UNFREEZE, 0);
-		pr("envmove: the kernel could not take the memory image: %e; thawed, nothing happened\n", r);
+		if (r == -16)
+			/* VMware's display driver refuses while the console's frame buffer
+			 * is held on the virtual GPU ("Can't hibernate while 3D resources
+			 * are active"): seen on fresh starts too, with nothing moving, on
+			 * real ESXi 8.0.3 hosts on 29 November 2026; it comes and goes */
+			pr("envmove: a driver refused to be frozen (on VMware: the display driver, while the console holds its screen on the virtual graphics card); thawed, nothing happened, the system runs here as before. Trying again later usually works\n");
+		else
+			pr("envmove: the kernel could not take the memory image: %e; thawed, nothing happened\n", r);
 		return 1;
 	}
 	if (!onsource)
@@ -2209,6 +2561,22 @@ static int leave(char **envp)
 		nap(100);
 	if (!name[0])
 		return thawfail("the network card did not come back", 0);
+	/* The card comes back as a new device under the kernel's own name (eth1).
+	 * The guest's firewall lets the move's card through by its name, so under
+	 * another name every call to the verdict port was turned away (an ICMP
+	 * "administratively prohibited", seen as "no route to host"): the moved
+	 * system could not tell this copy to power off, and "Bring it back" could
+	 * not reach it once the image had crossed (real ESXi 8.0.3 hosts, 29
+	 * November 2026). It gets its name back first. */
+	if (P.id.name[0] && !seq(name, P.id.name)) {
+		long rn = ifrename(s, name, P.id.name);
+		if (rn < 0)
+			pr("network: the card came back as %s and could not be given its name %s again: %e; calls to this system may be turned away by its firewall\n", name, P.id.name, rn);
+		else {
+			pr("network: the card came back as %s and has its name %s again\n", name, P.id.name);
+			scpy(name, P.id.name, sizeof name);
+		}
+	}
 	if ((r = ifconfigure(s, name, &P.id)) < 0)
 		return thawfail("cannot configure the network card", r);
 	sclose(s);
@@ -2237,10 +2605,79 @@ static int leave(char **envp)
 	}
 	if (sock < 0)
 		return thawfail("cannot reach the receiver to send the image", 0);
+	{
+		/* A receiver that dies while the image crosses never says so: the
+		 * connection just stops moving, and this system would stay frozen
+		 * until a person acted (a whole minute after "Bring it back", on
+		 * real hosts). Unacknowledged for 60 s, the connection fails, and
+		 * this system thaws: nothing can run on the other side yet. */
+		u32 ms = 60000;
+		sys6(54, sock, 6, 18, (long)&ms, 4, 0); /* setsockopt IPPROTO_TCP, TCP_USER_TIMEOUT */
+	}
 	i64 size = 0;
 	if ((r = sioctl(SNAP, SNAP_GET_IMAGE_SIZE, &size)) < 0)
 		return thawfail("cannot size the image", r);
 	u64 total = (u64)size / PAGE;
+	/* The kernel saves the pages this system took out of use (soft offline)
+	 * like any other: on the receiver they are no memory, and writing one
+	 * there took its kernel down (a page at 0xdef0000 that the receiver's
+	 * firmware keeps for itself, real ESXi 8.0.3 hosts, 29 November 2026). So
+	 * the page lists are read before anything is sent, those pages are taken
+	 * out of them and out of the counts in the header, and their contents are
+	 * skipped. They hold nothing: the kernel moved what was in them. */
+	static u8 hdr[PAGE] __attribute__((aligned(4096)));
+	long k0 = rdall(SNAP, hdr, PAGE);
+	if (k0 != PAGE)
+		return thawfail("reading the image", k0 < 0 ? k0 : -5);
+	u64 imgp = *(u64 *)(hdr + OFF_IMAGE_PAGES), lists0 = *(u64 *)(hdr + OFF_PAGES) - imgp - 1;
+	if (1 + lists0 + imgp != total)
+		return thawfail("the image header does not match the image's size", 0);
+	u64 *L = (u64 *)sys6(9, 0, (long)(lists0 * PAGE), 3, 0x22, -1, 0); /* anonymous, private */
+	if ((long)L < 0 && (long)L > -4096)
+		return thawfail("no memory to hold the image's page lists", (long)L);
+	for (u64 i = 0; i < lists0; i++) {
+		long k = rdall(SNAP, (u8 *)L + i * PAGE, PAGE);
+		if (k != PAGE)
+			return thawfail("reading the image", k < 0 ? k : -5);
+	}
+	u64 per = PAGE / 8, nl = lists0, ndropd = 0, ndrop = 0, keepn = 0, di = 0;
+	u64 *dropd = 0;
+	if (P.nrm) {
+		u64 most = 0;
+		for (int x = 0; x < P.nrm; x++)
+			most += P.rmhi[x] - P.rmlo[x] + 1;
+		dropd = alloc(sizeof(u64) * (most + 1));
+		for (u64 r0 = 0; r0 < lists0 * per; r0++) {
+			u64 e = L[r0];
+			if (e == END_OF_LIST)
+				break;
+			u64 pfn = e & ~ZERO_PAGE_FLAG;
+			int isdata = !(e & ZERO_PAGE_FLAG), gone = 0;
+			for (int x = 0; x < P.nrm && !gone; x++)
+				gone = pfn >= P.rmlo[x] && pfn <= P.rmhi[x];
+			if (gone) {
+				ndrop++;
+				if (isdata && ndropd < most)
+					dropd[ndropd++] = di;
+			} else
+				L[keepn++] = e;
+			if (isdata)
+				di++;
+		}
+		if (ndrop) {
+			nl = (keepn * 8 + PAGE - 1) / PAGE;
+			for (u64 r0 = keepn; r0 < nl * per; r0++)
+				L[r0] = END_OF_LIST;
+			imgp -= ndropd;
+			*(u64 *)(hdr + OFF_IMAGE_PAGES) = imgp;
+			*(u64 *)(hdr + OFF_PAGES) = 1 + nl + imgp;
+			*(u64 *)(hdr + OFF_PAGES + 8) = (1 + nl + imgp) * PAGE; /* size */
+			total = 1 + nl + imgp;
+			pr("memory: %U page(s) taken out of use here left out of the image\n", ndrop);
+		}
+	}
+	u64 dsrc = 0;
+	u64 dk = 0;
 	u8 *ftab = 0; /* fingerprints of what the receiver holds, per page frame */
 	if (P.pre >= 0) {
 		ftab = smmap(P.pre, P.premax * 16, 0);
@@ -2280,9 +2717,23 @@ static int leave(char **envp)
 	int gn = 0, gk = 0;
 	u64 *datapfn = 0;
 	for (u64 i = 0; i < total; i++) {
-		long k = rdall(SNAP, pg, PAGE);
-		if (k != PAGE)
-			return thawfail("reading the image", k < 0 ? k : -5);
+		if (i == 0)
+			memcpy(pg, hdr, PAGE);
+		else if (i <= nl)
+			memcpy(pg, (u8 *)L + (i - 1) * PAGE, PAGE);
+		else
+			for (;;) {
+				long k = rdall(SNAP, pg, PAGE);
+				if (k != PAGE)
+					return thawfail("reading the image", k < 0 ? k : -5);
+				if (dk < ndropd && dropd[dk] == dsrc) { /* a page taken out of use: left out */
+					dk++;
+					dsrc++;
+					continue;
+				}
+				dsrc++;
+				break;
+			}
 		if (i == 0) {
 			lists = *(u64 *)(pg + OFF_PAGES) - *(u64 *)(pg + OFF_IMAGE_PAGES) - 1;
 			ndata = total - 1 - lists;
@@ -2502,7 +2953,7 @@ static int finishrestore(void)
 		return 1;
 	}
 	pr("image loaded: %U pages (%U MiB); letting go of this machine's devices and restoring\n", P.total, P.total * PAGE >> 20);
-	if (letgo(0, 0) < 0) {
+	if (bridgesonly(P.stay, P.nstay) < 0) {
 		sioctl(SNAP, SNAP_UNFREEZE, 0);
 		return 1;
 	}
@@ -2637,7 +3088,7 @@ static int restore(void)
 		return 1;
 	}
 	pr("image loaded: %U pages (%U MiB); letting go of this machine's devices and restoring\n", P.total, P.total * PAGE >> 20);
-	if (letgo(0, 0) < 0) {
+	if (bridgesonly(P.stay, P.nstay) < 0) {
 		sioctl(SNAP, SNAP_UNFREEZE, 0);
 		return 1;
 	}
@@ -2710,6 +3161,7 @@ static int cmain(int argc, char **argv, char **envp)
 	/* Everything this program will ever touch stays in memory: nothing of it
 	 * may need a disk that this move is holding still. */
 	SYS(NR_mlockall, 3, 0, 0);
+	kmsg = (int)sopen("/dev/kmsg", O_WRONLY | O_CLOEXEC);
 	P.dconn = -1;
 	P.pre = -1;
 	P.vfd = -1;

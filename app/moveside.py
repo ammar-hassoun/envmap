@@ -766,8 +766,52 @@ class Esxi:
                 "tcard": keys["nics"].get(mac_ok(transfer["dst_mac"]), "")}
 
     def cd_out(self, key) -> None:
-        if str(key or "").strip():
-            self._wait(E.cd_set(self.es, self.moid, int(key), ""))
+        """The receiver CD taken out of the new VM. The moved system's kernel
+        locks the door of a CD it sees, and ESXi then asks whether to
+        disconnect anyway; nobody answers, and the change fails ("Connection
+        control operation failed", real ESXi 8.0.3 hosts, 29 November 2026).
+        That one question, about this CD, is answered yes: the CD holds only
+        the receiver, which nothing uses after the move."""
+        if not str(key or "").strip():
+            return
+        t = (E.cd_set(self.es, self.moid, int(key), "") or {}).get("task")
+        if not t:
+            return
+        end = time.time() + 600
+        info = self.es.task_info(t)
+        while info["state"] in ("queued", "running") and time.time() < end:
+            q = self.es.props("VirtualMachine", self.moid, ["runtime.question"]).get("runtime.question")
+            yes = cd_lock_yes(q)
+            if yes:
+                self.es.call('<AnswerVM xmlns="urn:vim25">' + _moref(self.moid, "_this", "VirtualMachine")
+                             + f"<questionId>{_x(yes[0])}</questionId><answerChoice>{_x(yes[1])}</answerChoice>"
+                             "</AnswerVM>")
+            time.sleep(0.6)
+            info = self.es.task_info(t)
+        if info["state"] != "success":
+            raise VirtError(f"ESXi: {info.get('error') or info['state']}")
+
+
+def cd_lock_yes(q) -> tuple[str, str] | None:
+    """(question id, the key of its "yes") when a VM's pending question is
+    ESXi's "the guest locked the CD door, disconnect anyway?"; None for any
+    other question, which is never answered here."""
+    if not isinstance(q, dict) or not q.get("id"):
+        return None
+    msgs = q.get("message")
+    msgs = msgs if isinstance(msgs, list) else [msgs] if msgs else []
+    ids = " ".join(str(m.get("id", "")) for m in msgs if isinstance(m, dict))
+    text = str(q.get("text") or "")
+    if "cdromdisconnect" not in ids.lower() and not re.search(r"locked the CD-ROM door", text, re.I):
+        return None
+    ch = (q.get("choice") or {}).get("choiceInfo") if isinstance(q.get("choice"), dict) else None
+    ch = ch if isinstance(ch, list) else [ch] if ch else []
+    for c in ch:
+        # ESXi 8.0.3: {"label": "button.yes", "summary": "Yes", "key": "0"}
+        if isinstance(c, dict) and (str(c.get("label") or "").strip().lower() in ("button.yes", "yes")
+                                    or str(c.get("summary") or "").strip().lower() == "yes"):
+            return str(q["id"]), str(c.get("key"))
+    return None
 
 
 def cpu_lack(src_caps: set, dst_caps: set, guest_flags: list) -> list:

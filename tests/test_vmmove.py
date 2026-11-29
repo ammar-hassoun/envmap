@@ -480,9 +480,26 @@ def test_move() -> None:
         pve.stop()
 
 
+def test_cd_lock() -> None:
+    # the question a real ESXi 8.0.3 host asked when the moved system had the
+    # receiver CD's door locked (29 November 2026)
+    txt = ("The guest operating system has locked the CD-ROM door and is probably using the CD-ROM, which can prevent "
+           "the guest from recognizing media changes. If possible, eject the CD-ROM from inside the guest before "
+           "disconnecting. Disconnect anyway and override the lock?")
+    q = {"_type": "VirtualMachineQuestionInfo", "id": "71579553", "text": txt,
+         "choice": {"choiceInfo": [{"label": "button.yes", "summary": "Yes", "key": "0"},
+                                   {"label": "button.no", "summary": "No", "key": "1"}], "defaultIndex": "1"},
+         "message": {"id": "msg.cdromdisconnect.locked", "text": txt}}
+    check("the CD-lock question is answered yes", moveside.cd_lock_yes(q) == ("71579553", "0"))
+    other = dict(q, text="The virtual machine might have been moved or copied.",
+                 message={"id": "msg.uuid.altered", "text": "moved or copied?"})
+    check("any other question is left alone", moveside.cd_lock_yes(other) is None)
+    check("no question, nothing to answer", moveside.cd_lock_yes(None) is None and moveside.cd_lock_yes({}) is None)
+
+
 def main() -> int:
     make_parts()
-    for t in (test_iso, test_receiver, test_specs, test_checks, test_move):
+    for t in (test_iso, test_receiver, test_specs, test_checks, test_cd_lock, test_move):
         try:
             t()
         except Exception as e:                                # noqa: BLE001

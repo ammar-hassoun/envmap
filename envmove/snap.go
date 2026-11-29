@@ -397,6 +397,10 @@ func pciIdentity(addr string) string {
 }
 
 // keptHere says what is wrong with the kept controllers on this machine, if anything.
+// rxKeep: on the receiver, the PCI addresses of the disk controllers the
+// arriving system keeps, as its pre-flight named them.
+var rxKeep []string
+
 func keptHere(keep []string) []string {
 	var bad []string
 	for _, k := range keep {
@@ -646,6 +650,13 @@ func judge(h hello, here []region) (lines []string, ok bool) {
 		ok = false
 	} else if len(h.Keep) > 0 {
 		lines = append(lines, fmt.Sprintf("disks: the %d controller(s) kept through the move are the same here", len(h.Keep)))
+	}
+	// the bridges to these stay when this machine lets go of its devices (restore)
+	rxKeep = nil
+	for _, k := range h.Keep {
+		if f := strings.Fields(k); len(f) > 0 {
+			rxKeep = append(rxKeep, f[0])
+		}
 	}
 	if r := release(); r != h.Release {
 		lines = append(lines, fmt.Sprintf("kernel: the sender runs %s, this receiver runs %s; they must be the same build", h.Release, r))
@@ -939,6 +950,7 @@ func send(to string, keep []string, fixes []string, clock string, repoint, copyd
 			h.Keep = append(h.Keep, pciIdentity(k))
 		}
 	}
+	var outOfUse []region
 	if err := preflight(to, h); err != nil {
 		g, ok := err.(errGaps)
 		if !ok {
@@ -958,6 +970,7 @@ func send(to string, keep []string, fixes []string, clock string, repoint, copyd
 		}
 		fmt.Printf("memory: %d KiB here is not memory on the receiver; taken out of use here first\n", total>>10)
 		h.Removed = formatMap(g.gaps)
+		outOfUse = g.gaps
 		if err := preflight(to, h); err != nil {
 			return err
 		}
@@ -1056,6 +1069,10 @@ func send(to string, keep []string, fixes []string, clock string, repoint, copyd
 		defer pre.close()
 	}
 	core := leavePlan(id, tcp.IP.To4().String(), tcp.Port, ps, plan, stay)
+	for _, g := range outOfUse {
+		// the kernel saves a page out of use in the image all the same: the core leaves it out
+		core = append(core, []byte(fmt.Sprintf("removed %d %d\n", g.Start/page, g.End/page))...)
+	}
 	if ds != nil {
 		core = append(core, []byte(ds.planLines()+"letgo\n")...)
 	}
@@ -1068,6 +1085,16 @@ func send(to string, keep []string, fixes []string, clock string, repoint, copyd
 		core = append(core, []byte(pre.planLine(6+len(extra)))...)
 		extra = append(extra, fd)
 	}
+	// The console's cursor stops blinking until the move is over: VMware's
+	// display driver refuses the memory image while the console is drawn.
+	blink := "/sys/class/graphics/fbcon/cursor_blink"
+	if was, err := os.ReadFile(blink); err == nil && strings.TrimSpace(string(was)) != "0" {
+		os.WriteFile(blink, []byte("0"), 0o200)
+		defer os.WriteFile(blink, []byte(strings.TrimSpace(string(was))), 0o200)
+	}
+	defer quietSlots(stay)()
+	defer quietVMCI()()
+	defer quietConsole()()
 	if err := letGo(keep); err != nil {
 		syscall.Close(snap)
 		if ds != nil {
@@ -1311,6 +1338,9 @@ func restore(c net.Conn, from, here []region, force, hold bool, format int) erro
 		return err
 	}
 	plan := fmt.Sprintf("total %d\nhold %d\nheader %x\n", total, h, header)
+	for _, a := range rxKeep {
+		plan += "stay " + a + "\n"
+	}
 	if len(clocks) > 0 {
 		hz := tscHz()
 		if hz == 0 {
