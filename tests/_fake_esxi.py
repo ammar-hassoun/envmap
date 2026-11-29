@@ -64,6 +64,15 @@ class Fault(Exception):
         self.kind, self.msg = kind, msg
 
 
+def _extra_in(cfg) -> dict:
+    """extraConfig entries of a spec: {key: value}."""
+    out = {}
+    for el in cfg:
+        if _l(el.tag) == "extraConfig":
+            out[_t(el, "key")] = _t(el, "value")
+    return out
+
+
 def _vm(name, guest, guest_full, cpus, mem_gib, disk_gib, net, power="poweredOn",
         ip="", tools="guestToolsRunning", notes="", iso=""):
     import uuid as _uuid
@@ -559,6 +568,13 @@ class FakeEsxi:
         }
         if p in simple:
             return simple[p]
+        if p == "config.extraConfig":
+            ex = vm.get("extra") or {}
+            if not ex:
+                return None
+            return ('<val xsi:type="ArrayOfOptionValue">' + "".join(
+                f'<OptionValue xsi:type="OptionValue"><key>{x(k)}</key><value xsi:type="xsd:string">{x(v)}</value>'
+                '</OptionValue>' for k, v in sorted(ex.items())) + '</val>')
         if p == "config.hardware.motherboardLayout":
             if self.old:
                 raise Fault("InvalidProperty", "config.hardware.motherboardLayout")
@@ -597,6 +613,22 @@ class FakeEsxi:
         vm = self._vm(this)
         if vm["power"] not in allowed:
             return self._task(vm["name"], desc, error=f"The attempted operation cannot be performed in the current state ({vm['power']}).")
+        if want == "poweredOn" and vm["power"] != "poweredOn" and getattr(self, "refuse_power_on", 0):
+            self.refuse_power_on -= 1
+            return self._task(vm["name"], desc, error="The operation is not supported on the object.")
+        if want == "poweredOn" and vm["power"] != "poweredOn":
+            # what ESXi does with featMask.vm.cpuid.*: "Max:0" hides the feature from this power-on;
+            # "Val:0" demands it be absent, and a host that has it refuses to start the VM
+            mask = set()
+            for k, v in (vm.get("extra") or {}).items():
+                if not k.lower().startswith("featmask.vm.cpuid."):
+                    continue
+                f = k.split(".", 3)[3].lower()
+                if v == "Val:0" and f"cpuid.{f}" in {c.lower() for c in self.cpu}:
+                    return self._task(vm["name"], desc, error=f"Feature 'cpuid.{f}' was 1, but must be 0.")
+                if v == "Max:0":
+                    mask.add(f)
+            vm["cpu_mask"] = mask
         vm["power"] = want
         vm["tools"] = "guestToolsRunning" if want == "poweredOn" else "guestToolsNotRunning"
         vm["uptime"] = 60 if want == "poweredOn" else 0
@@ -705,6 +737,12 @@ class FakeEsxi:
                     vm["secure_boot"] = _t(el, "efiSecureBootEnabled") == "true"
             elif n == "deviceChange":
                 self._device_change(vm, el)
+            elif n == "extraConfig":
+                ex = vm.setdefault("extra", {})
+                if _t(el, "value") == "":
+                    ex.pop(_t(el, "key"), None)
+                else:
+                    ex[_t(el, "key")] = _t(el, "value")
         return self._task(vm["name"], "reconfigure")
 
     def _device_change(self, vm, ch):
@@ -768,6 +806,7 @@ class FakeEsxi:
                  int(_t(cfg, "memoryMB")) / 1024, 1, "", power="poweredOff")
         vm["devices"] = [{"type": "VirtualPCIController", "key": 100}]
         vm["firmware"] = _t(cfg, "firmware") or "bios"
+        vm["extra"] = _extra_in(cfg)
         for ch in cfg:
             if _l(ch.tag) != "deviceChange":
                 continue

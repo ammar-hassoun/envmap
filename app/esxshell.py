@@ -344,6 +344,9 @@ def vmx_text(src: dict, *, name: str, stem: str, nets: list[dict], transfer: dic
     put("displayName", E.check_name(name, "VM name"))
     put("guestOS", vmx_guest(src.get("guest_id", "")) if src["flavor"] == "esxi" else "otherlinux-64")
     put("memSize", int(src["memory_mb"]))
+    if src["flavor"] == "esxi":
+        for k, v in sorted((src.get("featmask") or {}).items()):
+            put(k, v)
     put("numvcpus", cpus)
     if cps > 1:
         put("cpuid.coresPerSocket", cps)
@@ -614,9 +617,9 @@ class EsxiShell(moveside.Esxi):
         try:
             svc = {s.get("key"): s for s in E.host_detail(self.es).get("services", [])}
             if "TSM-SSH" in svc and not svc["TSM-SSH"].get("running"):
-                problems.append(f"SSH is switched off on {name}. Start it in the host's own client (Host → Manage → "
-                                "Services → TSM-SSH → Start); EnvMap cannot, because switching it on is a change the "
-                                "free licence refuses")
+                self.ssh_off = True
+                problems.append(f"SSH is switched off on {name}. Switch it on with the button below, or in the host's own client (Host → Manage → "
+                                "Services → TSM-SSH → Start)")
                 return problems, notes
         except VirtError:
             pass

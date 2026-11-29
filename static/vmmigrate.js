@@ -245,6 +245,8 @@
       : ': reading the VM, asking the guest, looking at the target…'), 'run');
     panelSay(ask ? 'Reading the two hosts…' : 'Checking…');
     $('[data-panel-go]').disabled = true;
+    paintWays(null);
+    lastWays = null;
     var body = { c: pend.from.conn, vm: pend.vm, node: pend.from.node, to: pend.to.conn, dst_node: pend.to.node };
     Object.keys(extra || {}).forEach(function (k) { body[k] = extra[k]; });
     if (ask) body.ask = true;
@@ -325,6 +327,7 @@
     $('[data-panel-title]').textContent = 'Move ' + pend.name + ' from ' + pend.from.name + ' to ' + pend.to.name;
     items($('[data-panel-problems]'), r.problems, 'bad');
     items($('[data-panel-notes]'), r.notes, 'note');
+    paintWays(r.ways);
     // where the disks go
     var st = (r.storages || []).map(function (s) {
       return { label: s.name + (s.free_gib !== null && s.free_gib !== undefined ? ' · ' + s.free_gib + ' GiB free' : ''),
@@ -400,7 +403,11 @@
     }
     $$('select', form).forEach(function (s) { if (window.enhanceSelect) window.enhanceSelect(s); });
     $('[data-panel-full]').href = '/virt/move?c=' + enc(pend.from.conn) + '&vm=' + enc(pend.vm) + '&node=' + enc(pend.from.node);
-    panelSay('');
+    // when it cannot go there as it is, "Move it now" takes the way that still lands it there
+    lastWays = r.ways || null;
+    panelSay(lastWays && (lastWays.mask || lastWays.off)
+      ? (lastWays.mask ? 'Move it now restarts it once with the processor features both hosts share, then moves it while it runs.'
+        : 'Move it now shuts it down cleanly, then moves it powered off.') : '', '');
     panel.hidden = false;
     if (panel.scrollIntoView) panel.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     // the cursor goes to what is being asked for
@@ -408,6 +415,167 @@
     if (!want || want.closest('[hidden]')) want = needs.confirm !== undefined ? $('#mgf_confirm', form) : null;
     if (want) want.focus({ preventScroll: true });
   }
+  /* ── when it cannot go there running: the ways that remain ── */
+  function hostByConn(conn) {
+    return hosts.filter(function (h) { return h.conn === conn && h.flavor === 'esxi' && !h.off; })[0] || null;
+  }
+  function paintWays(ways) {
+    var box = $('[data-panel-ways]');
+    box.textContent = '';
+    box.hidden = true;
+    if (!ways || !pend) return;
+    (ways.ssh || []).forEach(function (h) {
+      box.appendChild(el('p', '', 'SSH is off on ' + h.name + '. EnvMap works on that host through its shell, so it needs it on.'));
+      var r0 = el('div', 'mg-ways-b');
+      var sb = el('button', 'btn', 'Switch SSH on for ' + h.name);
+      sb.type = 'button';
+      sb.addEventListener('click', function () { sshOn(h, sb); });
+      r0.appendChild(sb);
+      box.appendChild(r0);
+    });
+    if (!(ways.off || ways.mask || (ways.instead || []).length)) { box.hidden = !(ways.ssh || []).length; return; }
+    var toSide = other(pend.fromSide), dir = pend.fromSide === 'a' ? 'ab' : 'ba';
+    var inst = (ways.instead || []).filter(function (h) { return hostByConn(h.conn); });
+    if (ways.mask) {
+      box.appendChild(el('p', '', 'Keep it on ' + pend.to.name + ' and running: EnvMap restarts it once with only the ' +
+        'processor features both hosts have (what vMotion calls EVC). It is down for about a minute, then it moves ' +
+        'while it runs, and can come back the same way later.'));
+      var rm = el('div', 'mg-ways-b');
+      var mb = el('button', 'btn', 'Restart it once, then move it');
+      mb.type = 'button';
+      mb.addEventListener('click', function () { maskThenMove(); });
+      rm.appendChild(mb);
+      box.appendChild(rm);
+    }
+    box.appendChild(el('p', '', inst.length
+      ? 'Or with no restart at all: move it to a host whose processor offers everything it uses.'
+      : 'No other host you may move to has a processor that offers everything it uses.'));
+    if (inst.length) {
+      var row = el('div', 'mg-ways-b');
+      inst.forEach(function (h) {
+        var b = el('button', 'btn', 'Move it to ' + h.name + ' instead');
+        b.type = 'button';
+        b.addEventListener('click', function () {
+          var host = hostByConn(h.conn);
+          if (!host) return;
+          choose(toSide, host.key);
+          start(dir, false);
+        });
+        row.appendChild(b);
+      });
+      box.appendChild(row);
+    }
+    if (ways.off) {
+      box.appendChild(el('p', '', 'Or move it to ' + pend.to.name + ' powered off: EnvMap shuts its system down cleanly ' +
+        'through VMware Tools, waits until it is off, then copies its disks and reads every byte back. Its services ' +
+        'are down until you start it on ' + pend.to.name + '; it is not started for you.'));
+      var row2 = el('div', 'mg-ways-b');
+      var off = el('button', 'btn', 'Shut it down, then move it powered off');
+      off.type = 'button';
+      off.addEventListener('click', function () { shutThenMove(); });
+      row2.appendChild(off);
+      box.appendChild(row2);
+    }
+    box.hidden = false;
+  }
+  var lastWays = null;
+  async function sshOn(h, b) {
+    b.disabled = true;
+    panelSay('Switching SSH on for ' + h.name + '…', 'run');
+    var r = await post('/virt/act', { action: 'host.service', c: h.conn, op: 'start', key: 'TSM-SSH',
+      confirm: values().confirm || '' });
+    if (!r.ok) {
+      b.disabled = false;
+      panelSay('✕ ' + h.name + ' did not switch SSH on: ' + cap(r.error || 'it refused') + '. On the host itself: ' +
+        'its client (Host → Actions → Services → Enable Secure Shell), or its console (F2 → Troubleshooting Options → ' +
+        'Enable SSH).', 'err');
+      return;
+    }
+    panelSay('SSH is on for ' + h.name + '. Checking again…', 'ok');
+    send(values(), false);
+  }
+  async function maskThenMove() {
+    if (!pend || busy) return;
+    var m = pend, keep = values();
+    if (!window.confirm('Restart ' + m.name + ' once now?\n\nIt is shut down cleanly and powered on again with only ' +
+      'the processor features ' + m.from.name + ' and ' + m.to.name + ' share. It is down for about a minute. Then it ' +
+      'moves to ' + m.to.name + ' while it runs. If it does not shut down within 10 minutes nothing is forced, and ' +
+      'if ESXi will not start it this way it is started as it was.')) return;
+    busy = true;
+    paintArrows();
+    waysOn(false);
+    $('[data-panel-go]').disabled = true;
+    panelSay('Writing the processor mask…', 'run');
+    var r = await post('/virt/migrate/cpumask', { c: m.from.conn, vm: m.vm, node: m.from.node, to: m.to.conn,
+      dst_node: m.to.node, confirm: keep.confirm || '' });
+    if (!r.ok) {
+      busy = false; paintArrows(); waysOn(true); $('[data-panel-go]').disabled = false;
+      panelSay('✕ ' + cap(r.error || 'it was not restarted') + '. Nothing changed.', 'err');
+      return;
+    }
+    var id = r.job.id, st = r.job;
+    while (['done', 'undone', 'failed'].indexOf(st.state) === -1) {
+      await new Promise(function (ok) { setTimeout(ok, 4000); });
+      var s = await getJSON('/virt/migrate/cpumask?id=' + enc(id));
+      if (s.ok) st = s.job;
+      panelSay(cap(st.say || '') + '… ' + Math.round(Date.now() / 1000 - st.t0) + ' s', 'run');
+    }
+    busy = false;
+    paintArrows();
+    $('[data-panel-go]').disabled = false;
+    if (st.state !== 'done') { waysOn(true); panelSay('✕ ' + cap(st.say || 'it was not restarted'), 'err'); return; }
+    say(cap(st.say) + '. Moving it now.', 'run');
+    return send(keep, false);
+  }
+  var SHUT_WAIT = 600;     // seconds a clean shutdown may take; it is never forced
+  function waysOn(on) {
+    $$('button', $('[data-panel-ways]')).forEach(function (b) { b.disabled = !on; });
+  }
+  async function shutThenMove() {
+    if (!pend || busy) return;
+    var m = pend, keep = values();
+    if (!window.confirm('Shut down ' + m.name + ' on ' + m.from.name + ' now?\n\nIts system is shut down cleanly ' +
+      'and its services stop. Once it is off, it is copied to ' + m.to.name + ' and not started: you start it there ' +
+      'when the copy is confirmed. If it does not shut down within ' + (SHUT_WAIT / 60) + ' minutes, nothing is forced ' +
+      'and it is not moved.')) return;
+    busy = true;
+    paintArrows();
+    waysOn(false);
+    $('[data-panel-go]').disabled = true;
+    panelSay('Asking ' + m.name + ' to shut down…', 'run');
+    var r = await post('/virt/act', { action: 'vm.shutdown', c: m.from.conn, vm: m.vm, node: m.from.node,
+      kind: 'qemu', confirm: keep.confirm || '' });
+    if (!r.ok) {
+      busy = false;
+      paintArrows();
+      waysOn(true);
+      panelSay('✕ It was not shut down: ' + cap(r.error || 'the host refused') + '. Nothing changed.', 'err');
+      return;
+    }
+    var t0 = Date.now();
+    while ((Date.now() - t0) / 1000 < SHUT_WAIT) {
+      await new Promise(function (ok) { setTimeout(ok, 5000); });
+      if (pend !== m || panel.hidden) { busy = false; paintArrows(); return; }    // the box was closed meanwhile
+      var s = await post('/virt/migrate/go', { c: m.from.conn, vm: m.vm, node: m.from.node, to: m.to.conn,
+        dst_node: m.to.node, ask: true });
+      panelSay('Shutting down ' + m.name + '… ' + Math.round((Date.now() - t0) / 1000) + ' s', 'run');
+      if (s.ok && s.power === 'stopped') {
+        busy = false;
+        m.off = true;
+        var go = {};
+        Object.keys(keep).forEach(function (k) {
+          if (['guest_user', 'guest_password', 'save_signin'].indexOf(k) === -1) go[k] = keep[k];
+        });
+        say(m.name + ' is off: moving it powered off to ' + m.to.name + '.', 'run');
+        return send(go, false);
+      }
+    }
+    busy = false;
+    paintArrows();
+    panelSay('✕ ' + m.name + ' did not shut down within ' + (SHUT_WAIT / 60) + ' minutes, so it was not moved. ' +
+      'Nothing was forced: look at its console, shut it down there, then move it.', 'err');
+  }
+
   function values() {
     var out = {};
     var form = $('[data-panel-form]');
@@ -601,7 +769,12 @@
     if (sel) start(sel.side === 'a' ? 'ab' : 'ba', true);
   });
   $('[data-panel-close]').addEventListener('click', function () { closePanel(); paintArrows(); });
-  $('[data-panel-go]').addEventListener('click', function () { send(values(), false); });
+  $('[data-panel-go]').addEventListener('click', function () {
+    // a way out the check found is taken by the same button: the move still lands where it was asked to
+    if (lastWays && lastWays.mask) return maskThenMove();
+    if (lastWays && lastWays.off) return shutThenMove();
+    send(values(), false);
+  });
   $('[data-panel-form]').addEventListener('submit', function (e) { e.preventDefault(); send(values(), false); });
   $('[data-panel-form]').addEventListener('keydown', function (e) {
     if (e.key === 'Enter' && e.target.tagName === 'INPUT') { e.preventDefault(); send(values(), false); }

@@ -96,6 +96,13 @@ func lookInit(cd string) {
 	time.Sleep(2 * time.Second) // a slot that is brought up late has come up by now
 	fmt.Printf("envlook%d: kernel %s, started with: %s\n", stage, release(), strings.TrimSpace(readFileString("/proc/cmdline")))
 	lookSay(stage, lookLines())
+	// the processor features this system was given: what a feature mask takes away is gone from here
+	for _, l := range strings.Split(readFileString("/proc/cpuinfo"), "\n") {
+		if strings.HasPrefix(l, "flags") {
+			fmt.Printf("envlook%d: cpu %s\n", stage, strings.TrimSpace(l))
+			break
+		}
+	}
 	for _, l := range lookKernel() {
 		fmt.Printf("envlook%d: kernel: %s\n", stage, l)
 	}

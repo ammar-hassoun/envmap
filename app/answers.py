@@ -2369,6 +2369,8 @@ CATALOGUE["certificates"] = {
 # tests/test_answers.py fails when an area is in neither set, so adding a page
 # forces the decision rather than deferring it indefinitely.
 NOT_ANSWERABLE = {
+    "pam_approve": "an action surface: saying yes to somebody else's "
+                   "privileged session",
     "bmc_console": "an action surface: a server's keyboard and screen",
     "bmc_power": "an action surface, not data — the servers themselves are "
                  "answerable (see bmc); powering one is not something a "

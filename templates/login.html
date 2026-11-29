@@ -94,6 +94,15 @@
 <div class="note">Uses your organisation's Microsoft account, including its
   own MFA policy.</div>
 {% endif %}
+{% if oidc_on %}
+{% if not microsoft %}<div class="or"><span>or</span></div>{% endif %}
+<a class="sso" href="/login/oidc?next={{ next|urlencode }}"{% if microsoft %} style="margin-top:8px;"{% endif %}>
+  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+       stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
+  Sign in with {{ oidc_label }}
+</a>
+{% endif %}
 <script nonce="{{ csp_nonce() }}">
 (function () {
   const wrap = document.getElementById('pk-wrap');

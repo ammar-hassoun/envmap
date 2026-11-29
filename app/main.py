@@ -39,8 +39,12 @@ from starlette.middleware.sessions import SessionMiddleware
 from . import memtrim, throttle
 memtrim.limit_arenas()
 from . import scene
+from . import cpumask, esxshell, moveside
 from . import city
 from . import virtops
+from . import pam_access
+from . import oidc
+from . import sshca
 from . import vmmove
 from . import bmcops
 from . import chain
@@ -163,7 +167,7 @@ OPEN_PATHS = ("/login", "/bootstrap", "/mfa", "/logout", "/favicon.ico",
               # reset by somebody who cannot sign in — neither can sit behind
               # the sign-in they exist to make possible
               "/invite", "/reset", "/forgot",
-              "/healthz", "/static", "/icons", "/auth/microsoft")
+              "/healthz", "/static", "/icons", "/auth/microsoft", "/auth/oidc")
 # reachable even when an ended trial has locked everything else
 # "/me", not "/profile": the account page has always been at /me, so a locked
 # install was also refusing people their own password and MFA settings
@@ -5497,6 +5501,33 @@ def _may_target(user, tid: str) -> bool:
     return rbac.may_target(user, tid, "pam_connect")
 
 
+APPROVAL_NEEDED = ("this target needs an approved access request — ask for one "
+                   "on the target's page, and an approver says yes")
+
+
+def _pam_grant(user, t: dict) -> tuple:
+    """(grant, refusal) for a session on this target. With approvals off, or
+    the target not governed by them, there is no grant and nothing refused.
+
+    ONE RULE FOR EVERY DOOR. The terminal page, the console page and both
+    sockets ask this, because a socket is reachable without the page: the
+    page asking alone would be a gate with the side door open."""
+    if not pam_access.required(t.get("is_prod")):
+        return None, ""
+    g = pam_access.grant_for((user or {}).get("email", ""), t.get("id", ""))
+    return (g, "") if g else (None, APPROVAL_NEEDED)
+
+
+def _with_grant(just, grant):
+    """The justification to open under: what was typed, or else the approved
+    request's own reason, ticket and length. An approver read those words;
+    asking the requester to type them again adds nothing but friction."""
+    if just or not grant:
+        return just
+    j = pam_access.justification_of(grant)
+    return pam.justification(j["ticket"], j["session_time"], j["summary"])
+
+
 def _target_change_refusal(user, add: bool) -> str:
     """The words for somebody who may not add a target (`add`) or change one.
     Separate from the decision below so a page can title a whole column of
@@ -5543,7 +5574,7 @@ def _pam_back(sec: str = "targets", **extra) -> str:
     return f"/pam?sec={sec}" + (f"&{q}" if q else "")
 
 
-PAM_TABS = ("targets", "sessions", "active", "sops")
+PAM_TABS = ("targets", "sessions", "active", "sops", "requests")
 
 
 @app.get("/pam", response_class=HTMLResponse)
@@ -5589,9 +5620,26 @@ def pam_page(request: Request, sec: str = "", msg: str = "", err: str = "",
                                d_from=sess_from, d_to=sess_to, visible=vis)
                   if on_sessions else [])
     _gw = pam.gateway_status()
+    # ACCESS REQUESTS. Approvers see what waits for them on the targets
+    # their approve grant reaches; everybody sees their own. The tab's count
+    # is what needs this reader's attention: waiting for their yes if they
+    # may approve, else their own still-open requests.
+    me_email = (me or {}).get("email", "")
+    may_approve = rbac.may_area(me, "pam_approve")
+    avis = rbac.visible_targets(me, "pam_approve") if may_approve else set()
+    req_pending = pam_access.pending(avis) if may_approve else []
+    req_mine = pam_access.mine(me_email)
+    req_count = (len([r for r in req_pending if r["who"].lower() != me_email.lower()])
+                 if may_approve else
+                 len([r for r in req_mine if r["state"] in ("pending", "approved")]))
     return templates.TemplateResponse(
         request, "pam.html",
         ctx(request, sec=cur, msg=msg, err=err, focus_target=focus,
+            req_pending=req_pending, req_mine=req_mine, req_count=req_count,
+            req_recent=(pam_access.recent(avis) if may_approve
+                        and cur == "requests" else []),
+            may_approve=may_approve, me_email=me_email,
+            approval_mode=pam.config()["require_approval"],
             targets=targets_l, sessions=sessions_l,
             # ALWAYS, not only on the Active tab. It used to be built only for
             # that tab, and the tab badge and the "live now" tile both read
@@ -5664,6 +5712,7 @@ def _pam_target_render(request: Request, stored: dict | None,
             clipboard_default=pam.config()["clipboard"],
             clipboard_protocols=pam.CLIPBOARD_PROTOCOLS,
             rdp_security=pam.RDP_SECURITY,
+            ca_ready=sshca.ready(), cert_minutes=sshca.VALID_MINUTES,
             may_pam_full=rbac.may_pam_full(me),
             may_connect=not _may_connect(request)))
 
@@ -5994,6 +6043,123 @@ async def pam_sop_preview(request: Request):
         request, "_sop_preview.html", {"r": sops.steps(body, _mdlite)})
 
 
+# ── Access requests (app/pam_access.py) ─────────────────────────
+def _pam_request_page(request: Request, t: dict, err: str = "", msg: str = "",
+                      form: dict | None = None):
+    """The gate when a target needs an approved request: the one already
+    waiting, or the form to file one -- with what was typed, on a refusal."""
+    me = getattr(request.state, "user", None) or {}
+    mine = [r for r in pam_access.mine(me.get("email", ""))
+            if r["target_id"] == t["id"]]
+    waiting = next((r for r in mine if r["state"] == "pending"), None)
+    last = next((r for r in mine if r["state"] not in ("pending",)), None)
+    return templates.TemplateResponse(
+        request, "pam_request.html",
+        ctx(request, t=t, err=err, msg=msg, form=form or {}, waiting=waiting,
+            last=last, session_times=pam.SESSION_TIMES),
+        status_code=200)
+
+
+def _pam_mail(to: str, subject: str, body: str) -> None:
+    """Best effort: a request or a decision still stands if mail is not set
+    up or a relay refuses. The Requests tab is the record, not the inbox."""
+    if not (mailer.configured() and mailer.deliverable(to)):
+        return
+    try:
+        mailer.send(to, subject, body)
+    except Exception as e:  # noqa: BLE001 -- a relay must not undo a decision
+        auth.audit(None, "pam_request_mail_failed", to, str(e)[:200])
+
+
+def _pam_tell_approvers(r: dict) -> None:
+    base = mailer.public_base()
+    link = f"{base}/pam?sec=requests" if base else "Privileged Access → Requests"
+    for u in auth.users().values():
+        if (u.get("disabled") or (u.get("email") or "").lower() == r["who"].lower()
+                or not rbac.may_target(u, r["target_id"], "pam_approve")):
+            continue
+        _pam_mail(u["email"], f"Access request: {r['target_name']}",
+                  f"{r['who']} asks for {r['minutes']} minutes on "
+                  f"{r['target_name']}.\n\nReason: {r['reason']}\n"
+                  f"Ticket: {r['ticket']}\n\nDecide here: {link}\n")
+
+
+@app.post("/pam/requests/new")
+async def pam_request_new(request: Request):
+    f = await request.form()
+    me = getattr(request.state, "user", None) or {}
+    tid = str(f.get("tid") or "")
+    t = pam.target(tid)
+    if not t:
+        return RedirectResponse(_pam_back("targets", err="that target is gone"), 303)
+    if (why := _may_connect(request)) or not _may_target(me, tid):
+        return RedirectResponse(_pam_back(
+            "targets", err=why or "your roles do not include this target"), 303)
+    form = {"reason": str(f.get("reason") or ""),
+            "ticket": str(f.get("ticket") or ""),
+            "minutes": str(f.get("minutes") or "")}
+    try:
+        r = pam_access.file_request(me.get("email", ""), t, form["reason"],
+                              form["ticket"], form["minutes"])
+    except pam_access.Refused as e:
+        return _pam_request_page(request, t, err=str(e), form=form)
+    auth.audit(me, "pam_request_created", t["name"],
+               f"{r['minutes']} min — {r['reason']} [{r['ticket']}] ({r['id']})",
+               _client_ip(request))
+    await run_in_threadpool(_pam_tell_approvers, r)
+    return RedirectResponse(_pam_back(
+        "requests", msg=f"asked for access to {t['name']} — an approver decides"),
+        303)
+
+
+@app.post("/pam/requests/{rid}/decide")
+async def pam_request_decide(request: Request, rid: str):
+    f = await request.form()
+    me = getattr(request.state, "user", None) or {}
+    r = pam_access.get(rid)
+    if not r:
+        return RedirectResponse(_pam_back("requests", err="that request is gone"), 303)
+    if not rbac.may_target(me, r["target_id"], "pam_approve"):
+        auth.audit(me, "pam_request_decide_denied", r["target_name"], rid,
+                   _client_ip(request))
+        return RedirectResponse(_pam_back(
+            "requests", err="deciding this request needs “Privileged Access: "
+            "approve” on its target"), 303)
+    approve = str(f.get("action") or "") == "approve"
+    try:
+        r = pam_access.decide(rid, me.get("email", ""), approve,
+                              str(f.get("note") or ""))
+    except pam_access.Refused as e:
+        return RedirectResponse(_pam_back("requests", err=str(e)), 303)
+    word = "approved" if approve else "denied"
+    auth.audit(me, f"pam_request_{word}", r["target_name"],
+               f"{r['who']} — {r['minutes']} min ({rid})"
+               + (f" — {r['note']}" if r["note"] else ""), _client_ip(request))
+    base = mailer.public_base()
+    await run_in_threadpool(
+        _pam_mail, r["who"], f"Access request {word}: {r['target_name']}",
+        f"{me.get('email', '')} {word} your request for {r['minutes']} minutes "
+        f"on {r['target_name']}."
+        + (f"\n\nNote: {r['note']}" if r["note"] else "")
+        + (f"\n\nOpen it: {base}/pam/targets/{r['target_id']}" if base and approve
+           else "") + "\n")
+    return RedirectResponse(_pam_back(
+        "requests", msg=f"{word} {r['who']}'s request for {r['target_name']}"), 303)
+
+
+@app.post("/pam/requests/{rid}/cancel")
+async def pam_request_cancel(request: Request, rid: str):
+    me = getattr(request.state, "user", None) or {}
+    try:
+        r = pam_access.cancel(rid, me.get("email", ""))
+    except pam_access.Refused as e:
+        return RedirectResponse(_pam_back("requests", err=str(e)), 303)
+    auth.audit(me, "pam_request_cancelled", r["target_name"], rid,
+               _client_ip(request))
+    return RedirectResponse(_pam_back(
+        "requests", msg=f"withdrew the request for {r['target_name']}"), 303)
+
+
 def _pam_opened_detail(just: dict) -> str:
     """The audit line for a session that just opened — the three-part
     justification folded in when one was given."""
@@ -6009,6 +6175,13 @@ def _pam_preconnect(request, t, action, confirm, ticket, stime, summary,
     Returns a rendered confirm page when something is still needed, else None.
     When a reason is required it demands all three parts — ticket URL, session
     time and summary — validated by pam.justification()."""
+    me = getattr(request.state, "user", None)
+    grant, why = _pam_grant(me, t)
+    if why:
+        return _pam_request_page(request, t)
+    if grant and pam.justification(ticket, stime, summary) is None:
+        j = pam_access.justification_of(grant)
+        ticket, stime, summary = j["ticket"], j["session_time"], j["summary"]
     need_name = bool(t.get("is_prod")) and confirm != t["name"]
     need_reason = (pam.reason_required(t.get("is_prod"))
                    and pam.justification(ticket, stime, summary) is None)
@@ -6085,11 +6258,15 @@ async def pam_ssh_socket(ws: WebSocket, tid: str = "", rows: int = 24,
     if meta["is_prod"] and ws.query_params.get("confirm", "") != meta["name"]:
         await refuse(f"{meta['name']} is production — type its name to connect")
         return
+    grant, why = _pam_grant(me, {**meta, "id": tid})
+    if why:
+        await refuse(why); return
     ip = _client_ip(ws)
     where = f"{meta['name']} · {meta['address']}"
-    just = pam.justification(ws.query_params.get("ticket", ""),
-                             ws.query_params.get("stime", ""),
-                             ws.query_params.get("summary", ""))
+    just = _with_grant(pam.justification(ws.query_params.get("ticket", ""),
+                                         ws.query_params.get("stime", ""),
+                                         ws.query_params.get("summary", "")),
+                       grant)
     if pam.reason_required(meta["is_prod"]) and not just:
         await refuse("this target needs a ticket URL, a session time and a "
                      "summary before a session opens — reconnect from the target "
@@ -6101,10 +6278,12 @@ async def pam_ssh_socket(ws: WebSocket, tid: str = "", rows: int = 24,
         await refuse(f"you already hold {cfg['max_concurrent']} live session(s) — "
                      "the concurrent-session limit for this installation"); return
     try:
-        term = await run_in_threadpool(pam.open_ssh, tid, rows, cols)
+        term = await run_in_threadpool(pam.open_ssh, tid, rows, cols,
+                                       me.get("email", ""))
     except pam.Refused as e:
         await refuse(str(e)); return
-    auth.audit(me, "pam_ssh", where, _pam_opened_detail(just), ip)
+    auth.audit(me, "pam_ssh", where, _pam_opened_detail(just)
+               + (f" — under approved request {grant['id']}" if grant else ""), ip)
     typed = kmanage.pty_audit_line()
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     used: set = set()
@@ -6119,6 +6298,8 @@ async def pam_ssh_socket(ws: WebSocket, tid: str = "", rows: int = 24,
     # recording existed, so with recording off the session was on no list: it
     # could not be seen or ended, and the concurrent cap never counted it.
     sid = rec.id if rec else pam.new_session_id()
+    if rec and grant:
+        pam_access.mark_session(sid, grant["id"])
     pam.register_active(sid, {"who": me.get("email", ""),
                               "target": meta["name"], "target_id": tid,
                               "address": meta["address"],
@@ -6196,6 +6377,11 @@ async def pam_ssh_socket(ws: WebSocket, tid: str = "", rows: int = 24,
                 cap = pam.session_cap_seconds(just.get("session_time", ""))
                 if cap:
                     maxd = min(maxd, cap) if maxd else cap
+                # AN APPROVAL ENDS WHEN ITS WINDOW DOES, not an hour after the
+                # last session opened inside it.
+                if grant and grant["seconds_left"]:
+                    left = grant["seconds_left"]
+                    maxd = min(maxd, left) if maxd else left
                 if not idle and not maxd:
                     return
                 opened = time.time()
@@ -6455,11 +6641,15 @@ async def pam_guac_socket(ws: WebSocket, tid: str = "", w: int = 0, h: int = 0):
         await refuse("your roles do not include this target"); return
     if t.get("is_prod") and ws.query_params.get("confirm", "") != t["name"]:
         await refuse(f"{t['name']} is production — confirm its name first"); return
+    grant, why = _pam_grant(me, t)
+    if why:
+        await refuse(why); return
     ip = _client_ip(ws)
     where = f"{t['name']} · {t['address']}"
-    just = pam.justification(ws.query_params.get("ticket", ""),
-                             ws.query_params.get("stime", ""),
-                             ws.query_params.get("summary", ""))
+    just = _with_grant(pam.justification(ws.query_params.get("ticket", ""),
+                                         ws.query_params.get("stime", ""),
+                                         ws.query_params.get("summary", "")),
+                       grant)
     if pam.reason_required(t.get("is_prod")) and not just:
         await refuse("this target needs a ticket URL, a session time and a "
                      "summary before a session opens — reconnect from the target "
@@ -6481,6 +6671,8 @@ async def pam_guac_socket(ws: WebSocket, tid: str = "", w: int = 0, h: int = 0):
     # and so is a web seat's pod label -- which the warmer reads to tell a
     # seat somebody is using from one it may delete.
     sid = rec.id if rec else pam.new_session_id()
+    if rec and grant:
+        pam_access.mark_session(sid, grant["id"])
 
     # Open guacd and complete its handshake with the target's parameters. For a
     # WEB target the parameters describe a browser this portal just started —
@@ -6628,7 +6820,8 @@ async def pam_guac_socket(ws: WebSocket, tid: str = "", w: int = 0, h: int = 0):
         return
 
     auth.audit(me, "pam_console", where,
-               f"{protocol.upper()} " + _pam_opened_detail(just), ip)
+               f"{protocol.upper()} " + _pam_opened_detail(just)
+               + (f" — under approved request {grant['id']}" if grant else ""), ip)
     # No `cast`: guacd writes the RDP/VNC recording in its own format for its
     # own player, so there is nothing to tail. The row reports unwatchable and
     # the page says so, rather than offering a control that would open an
@@ -6704,6 +6897,9 @@ async def pam_guac_socket(ws: WebSocket, tid: str = "", w: int = 0, h: int = 0):
         _cap = pam.session_cap_seconds(just.get("session_time", ""))
         if _cap:
             maxd = min(maxd, _cap) if maxd else _cap
+        if grant and grant["seconds_left"]:
+            maxd = (min(maxd, grant["seconds_left"]) if maxd
+                    else grant["seconds_left"])
         if not idle and not maxd:
             return
         opened = time.time()
@@ -7608,7 +7804,30 @@ def settings_pam(request: Request, msg: str = ""):
             web_why=webseat.why_unavailable(pam.config()),
             web_clusters=webseat.cluster_options(),
             clipboard_rules=pam.CLIPBOARD,
+            ca=sshca.config(), ca_minutes=sshca.VALID_MINUTES,
             rec_mb=round(pam.store_bytes() / (1024 * 1024), 1)))
+
+
+@app.post("/settings/pam/ssh-ca")
+async def settings_pam_ssh_ca(request: Request):
+    """Make, or deliberately replace, the SSH certificate authority. Reached
+    under /settings, so the Settings area governs it like the page."""
+    f = await request.form()
+    me = getattr(request.state, "user", None) or {}
+    action = str(f.get("action") or "")
+    try:
+        if action == "replace":
+            ca = await run_in_threadpool(sshca.replace, me.get("email", ""))
+        else:
+            ca = await run_in_threadpool(sshca.create, me.get("email", ""))
+    except sshca.CaError as e:
+        return RedirectResponse("/settings/pam?msg=" + urllib.parse.quote(
+            f"⚠ {e}") + "#ssh-ca", 303)
+    auth.audit(me, "pam_ssh_ca_" + ("replaced" if action == "replace" else "created"),
+               "ssh certificate authority", ca["fingerprint"], _client_ip(request))
+    return RedirectResponse("/settings/pam?msg=" + urllib.parse.quote(
+        "SSH certificate authority " + ("replaced" if action == "replace"
+                                        else "created")) + "#ssh-ca", 303)
 
 
 @app.post("/settings/pam")
@@ -7629,6 +7848,7 @@ async def settings_pam_save(request: Request):
                     guacd_image=f.get("guacd_image"),
                     rdp_width=f.get("rdp_width"), rdp_height=f.get("rdp_height"),
                     require_reason=f.get("require_reason"),
+                    require_approval=f.get("require_approval"),
                     clipboard=f.get("clipboard"),
                     idle_timeout=f.get("idle_timeout"),
                     max_duration=f.get("max_duration"),
@@ -9448,7 +9668,8 @@ def login_form(request: Request, err: str = "", next: str = "/"):
     return templates.TemplateResponse(
         request, "login.html", {"request": request, "status": None, "err": err,
                        "next": next, "microsoft": bool(tenants),
-                       "ms_tenants": tenants})
+                       "ms_tenants": tenants,
+                       "oidc_on": oidc.ready(), "oidc_label": oidc.label()})
 
 
 @app.post("/login")
@@ -9561,6 +9782,80 @@ def microsoft_callback(request: Request, code: str = "", state: str = "",
     auth.update_user(u["id"], last_login=time.strftime("%Y-%m-%d %H:%M:%S"))
     auth.audit(u, "login_microsoft", who["email"], f"tenant {who['tenant']}",
                ip)
+    return RedirectResponse(nxt if nxt.startswith("/") else "/", 303)
+
+
+# ── sign in with any OpenID Connect provider (app/oidc.py) ──────
+def _oidc_redirect_uri(request: Request) -> str:
+    """The callback the provider sends the browser back to; the exact URL
+    must be registered at the provider, so an override exists for a portal
+    whose proxy headers make the derived one wrong (see _sso_redirect_uri)."""
+    override = oidc.config()["redirect_override"]
+    if override:
+        return override
+    return str(request.base_url).rstrip("/") + "/auth/oidc/callback"
+
+
+@app.get("/login/oidc")
+def login_oidc(request: Request, next: str = "/"):
+    if not oidc.ready():
+        return RedirectResponse("/login?err=single sign-on is not configured", 303)
+    try:
+        url, state, nonce, verifier = oidc.begin(_oidc_redirect_uri(request))
+    except oidc.OidcError as e:
+        return RedirectResponse(f"/login?err={urllib.parse.quote(str(e))}", 303)
+    request.session.update({"oidc_state": state, "oidc_nonce": nonce,
+                            "oidc_verifier": verifier,
+                            "oidc_next": _local_path(next)})
+    return RedirectResponse(url, 303)
+
+
+@app.get("/auth/oidc/callback")
+def oidc_callback(request: Request, code: str = "", state: str = "",
+                  error: str = "", error_description: str = ""):
+    if not oidc.ready():
+        return RedirectResponse("/login", 303)
+    ip = _client_ip(request)
+    if error:
+        detail = (error_description or error).split(".")[0][:160]
+        return RedirectResponse(f"/login?err={urllib.parse.quote(detail)}", 303)
+    want = request.session.pop("oidc_state", "")
+    nonce = request.session.pop("oidc_nonce", "")
+    verifier = request.session.pop("oidc_verifier", "")
+    nxt = _local_path(request.session.pop("oidc_next", "/"))
+    if not code or not want or state != want or not verifier:
+        return RedirectResponse(
+            "/login?err=the sign-in did not start here — please try again", 303)
+    try:
+        who = oidc.complete(code, _oidc_redirect_uri(request), nonce, verifier)
+    except oidc.OidcError as e:
+        auth.audit(None, "login_oidc_failed", detail=str(e), ip=ip)
+        return RedirectResponse(f"/login?err={urllib.parse.quote(str(e))}", 303)
+    cfg = oidc.config()
+    u = auth.by_email(who["email"])
+    if u and u.get("disabled"):
+        auth.audit(u, "login_oidc_denied", who["email"], "account disabled", ip)
+        return RedirectResponse("/login?err=this account is disabled", 303)
+    if not u:
+        if not cfg["auto_create"]:
+            auth.audit(None, "login_oidc_denied", who["email"],
+                       "no portal account and auto-create is off", ip)
+            return RedirectResponse(
+                "/login?err=" + urllib.parse.quote(
+                    f"{who['email']} has no account here — ask an admin to "
+                    "add you"), 303)
+        uid = auth.create_sso_user(who["email"], who["name"])
+        u = auth.by_id(uid)
+        auth.audit(u, "user_autocreated_oidc", who["email"], ip=ip)
+    auth.audit(u, "login_oidc", who["email"], f"via {oidc.label(cfg)}", ip)
+    if cfg["local_mfa"]:
+        # The provider's own MFA is not trusted to be on: EnvMap's code is
+        # asked as well, exactly as after a password.
+        _begin_session(request, u["id"], mfa_ok=False, next=nxt)
+        return RedirectResponse(
+            "/mfa" if u.get("mfa_enrolled") else "/mfa/setup", 303)
+    _begin_session(request, u["id"], mfa_ok=True)
+    auth.update_user(u["id"], last_login=time.strftime("%Y-%m-%d %H:%M:%S"))
     return RedirectResponse(nxt if nxt.startswith("/") else "/", 303)
 
 
@@ -12161,7 +12456,7 @@ def _migrate_go(me, p: dict, ip: str) -> dict:
         if plan["src"].get("signin_refused"):
             needs["signin"] = "refused"
         return {"ok": True, "started": False, "needs": needs, "problems": plan["problems"],
-                "notes": plan["notes"], **out}
+                "notes": plan["notes"], "ways": plan.get("ways") or {}, **out}
     src_conn = virtops.find_conn(form["c"]) or {}
     if fill["signin"] == "typed" and p.get("save_signin"):
         # it has just been seen to work on this VM: kept for the host's other VMs
@@ -12194,6 +12489,57 @@ async def virt_migrate_go(request: Request):
     except VirtError as e:
         auth.audit(me, "virt_vm_move_refused", _move_where(p), str(e)[:300], _client_ip(request))
         return JSONResponse({"ok": False, "error": str(e)})
+
+
+@app.post("/virt/migrate/cpumask")
+async def virt_migrate_cpumask(request: Request):
+    """Restart a running ESXi VM once with only the processor features its
+    host and the chosen host share, so it can move there while it runs."""
+    me = getattr(request.state, "user", None)
+    p = await _move_body(request)
+    if p is None:
+        return JSONResponse({"ok": False, "error": "a JSON body"}, 415)
+    src_conn, dst_conn = _virt_conn(request, p.get("c", "")), _virt_conn(request, p.get("to", ""))
+    if not src_conn or not dst_conn:
+        return JSONResponse({"ok": False, "error": "unknown connection"}, 404)
+    where = _move_where(p)
+    try:
+        st = await run_in_threadpool(_cpumask_start, me, src_conn, dst_conn, p, _client_ip(request))
+    except VirtError as e:
+        auth.audit(me, "virt_vm_cpu_mask_refused", where, str(e)[:300], _client_ip(request))
+        return JSONResponse({"ok": False, "error": str(e)})
+    return JSONResponse({"ok": True, "job": cpumask.public(st)})
+
+
+def _cpumask_start(me, src_conn: dict, dst_conn: dict, p: dict, ip: str) -> dict:
+    why = vmmove.may_move(me, src_conn, dst_conn)
+    if why:
+        raise VirtError(why)
+    if virtops.flavor(src_conn) != "esxi" or virtops.flavor(dst_conn) != "esxi":
+        raise VirtError("a processor mask is for a move between two ESXi hosts")
+    vm = str(p.get("vm", ""))
+    src = moveside.Esxi(src_conn, vm)
+    if esxshell.restricted(src_conn):
+        raise VirtError(f"{src_conn.get('name', 'the host')} runs the free ESXi licence, whose API does not take "
+                        "changes: move the VM powered off instead")
+    name = E_vm_name(src)
+    # powering a VM off and on is the power right, with a production host's name check
+    virtops.gate(me, src_conn, "vm.shutdown", str(p.get("confirm", "")), name)
+    keys = cpumask.keys_for(src.cpu_caps(), moveside.Esxi(dst_conn).cpu_caps())
+    return cpumask.start(me, src_conn, vm, name, keys, ip)
+
+
+def E_vm_name(side) -> str:
+    from . import esxiops
+    return str(esxiops.vm_detail(side.es, side.moid).get("name") or side.moid)
+
+
+@app.get("/virt/migrate/cpumask")
+async def virt_migrate_cpumask_state(request: Request, id: str = ""):
+    st = cpumask.get(id)
+    if not st or not _virt_conn(request, st.get("conn", "")):
+        return JSONResponse({"ok": False, "error": "unknown restart"}, 404)
+    return JSONResponse({"ok": True, "job": cpumask.public(st)})
 
 
 @app.get("/virt/moves", response_class=HTMLResponse)
@@ -14457,7 +14803,8 @@ def _sso_rows(cfg: dict) -> list:
 
 def _admin_users_render(request: Request, me: dict, msg: str = "",
                         err: str = "", sso_err: str = "", sso_form=None,
-                        status_code: int = 200):
+                        status_code: int = 200, oidc_err: str = "",
+                        oidc_form=None):
     """The Users page, for the GET and for a refused Microsoft save — which
     re-renders with the dialog open and the submission in it, rather than
     redirecting and throwing away a list of tenants somebody just typed."""
@@ -14496,7 +14843,13 @@ def _admin_users_render(request: Request, me: dict, msg: str = "",
             sso_label=sso.label,
             sso_redirect=_sso_redirect_uri(request),
             sso_msg=request.query_params.get("sso_msg", ""),
-            sso_err=sso_err, **rc), status_code=status_code)
+            sso_err=sso_err,
+            oidc_cfg=oidc.config(),
+            oidc_form=oidc_form or {**oidc.config(), "domains_text":
+                                    ", ".join(oidc.config()["domains"])},
+            oidc_redirect=_oidc_redirect_uri(request),
+            oidc_msg=request.query_params.get("oidc_msg", ""),
+            oidc_err=oidc_err, **rc), status_code=status_code)
     if shown:
         # The one response carrying the link is not kept by the browser either,
         # so Back cannot bring back what the page says is gone.
@@ -14646,6 +14999,44 @@ def admin_audit_export(request: Request, q: str = "", action: str = "",
         buf.getvalue(), media_type="text/csv",
         headers={"Content-Disposition":
                  'attachment; filename="portal-audit.csv"'})
+
+
+@app.post("/admin/oidc")
+async def admin_oidc(request: Request):
+    """Save the OpenID Connect provider. A refused save re-renders the page
+    with what was typed (minus the secret), never a redirect."""
+    me = _admin(request)
+    if not me:
+        return RedirectResponse(
+            "/admin/users?err=your roles do not include User accounts", 303)
+    f = await request.form()
+    domains, bad = oidc.parse_domains(str(f.get("domains") or ""))
+    fields = {"enabled": bool(f.get("enabled")),
+              "label": str(f.get("label") or "").strip()[:40],
+              "issuer": str(f.get("issuer") or "").strip().rstrip("/"),
+              "client_id": str(f.get("client_id") or "").strip(),
+              "client_secret": str(f.get("client_secret") or ""),
+              "domains": domains,
+              "auto_create": bool(f.get("auto_create")),
+              "local_mfa": bool(f.get("local_mfa")),
+              "redirect_override": str(f.get("redirect_override") or "").strip()}
+    form = {**{k: v for k, v in fields.items() if k != "client_secret"},
+            "domains_text": str(f.get("domains") or "")}
+    cand = oidc.merged(**dict(fields))
+    why = (f"“{bad[0]}” is not a domain" if bad else oidc.problem(cand))
+    tested = ""
+    if not why and cand["enabled"]:
+        ok, tested = await run_in_threadpool(oidc.test, cand["issuer"])
+        if not ok:
+            why = tested
+    if why:
+        return _admin_users_render(request, me, oidc_err=why, oidc_form=form)
+    oidc.save(**fields)
+    auth.audit(me, "oidc_saved", cand["issuer"] or "oidc",
+               ("enabled" if cand["enabled"] else "off")
+               + f" · {', '.join(domains)}", _client_ip(request))
+    return RedirectResponse("/admin/users?oidc_msg=" + urllib.parse.quote(
+        "Single sign-on saved" + (f" — {tested}" if tested else "")) + "#oidc", 303)
 
 
 @app.post("/admin/sso")

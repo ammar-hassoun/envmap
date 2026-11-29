@@ -3030,6 +3030,11 @@ button.mg-opt, button.mg-link { background:none; border:0; box-shadow:none; padd
 button.mg-opt:disabled { color:var(--faint); cursor:not-allowed; text-decoration:none; filter:none; }
 a.mg-link { font-size:12px; color:var(--accent-ink); }
 .mg-panel { margin:0 0 16px; border-color:var(--accent-ink); }
+.mg-ways { margin:0 0 14px; display:flex; flex-direction:column; gap:8px; }
+.mg-ways[hidden] { display:none; }
+.mg-ways p { margin:0; font-size:13px; line-height:1.45; }
+.mg-ways-b { display:flex; flex-wrap:wrap; gap:8px; }
+.mg-ways-b button { max-width:100%; white-space:normal; text-align:left; }
 .mg-form { display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:14px 18px; margin:0 0 14px; }
 .mg-form:empty { display:none; }
 .mg-field { display:flex; flex-direction:column; gap:5px; min-width:0; }

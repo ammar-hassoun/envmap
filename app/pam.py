@@ -216,7 +216,7 @@ def _migrate(c: sqlite3.Connection) -> None:
         hostname TEXT DEFAULT '',            -- the machine's own name; address may be an IP
         label TEXT DEFAULT '',               -- what people call it, free text
         username TEXT DEFAULT '',
-        auth_kind TEXT DEFAULT '',           -- key | password | none
+        auth_kind TEXT DEFAULT '',           -- key | password | cert | none
         secret_sealed TEXT DEFAULT '',       -- the key or password, via secretbox
         extra TEXT DEFAULT '',               -- JSON, protocol-specific
         asset_id TEXT DEFAULT '', notes TEXT DEFAULT '',
@@ -276,7 +276,9 @@ def _migrate(c: sqlite3.Connection) -> None:
     # written when it OPENS now (see start_recording), so a portal that dies
     # mid-session leaves a `running` row behind -- and these two are how a
     # later process tells that row from one another replica is still serving.
-    for col in ("owner", "beat"):
+    # Which approved access request a session was opened under (see
+    # app/pam_access.py), so a recording reads next to the yes that allowed it.
+    for col in ("owner", "beat", "request_id"):
         if col not in shave:
             c.execute(f"ALTER TABLE pam_sessions ADD COLUMN {col} TEXT DEFAULT ''")
     # A target's SSH host key, pinned at first contact. See `seed_known_hosts`.
@@ -348,6 +350,10 @@ DEFAULTS = {"enabled": (os.environ.get("PORTAL_PAM", "") or "").strip().lower()
             "guac_color_depth": "",
             # session governance — a real PAM does not just record, it constrains
             "require_reason": "prod",     # off | prod | always
+            # A SECOND PERSON'S YES, see app/pam_access.py. Off by default:
+            # an upgrade must not lock every operator out of production until
+            # somebody has been given the approver grant.
+            "require_approval": "off",    # off | prod | always
             "idle_timeout": 1800,         # seconds with no input before close; 0 off
             "max_duration": 0,            # hard cap on a session's length; 0 off
             "max_concurrent": 0,          # live sessions one person may hold; 0 off
@@ -427,6 +433,8 @@ def config() -> dict:
     got["guacd_host"] = str(got.get("guacd_host") or "127.0.0.1").strip()
     if got.get("require_reason") not in REASON_MODES:
         got["require_reason"] = "prod"
+    if got.get("require_approval") not in REASON_MODES:
+        got["require_approval"] = "off"
     if got.get("clipboard") not in CLIPBOARD:
         got["clipboard"] = "both"
     got["web_browser"] = bool(got.get("web_browser"))
@@ -770,7 +778,8 @@ def _target_view(rows: list) -> list:
         r["needs_guac"] = bool(
             PROTOCOLS.get(r.get("protocol", ""), {}).get("guac")
             or (r["web"] and cfg["web_browser"]))
-        r["has_secret"] = bool(r.get("auth_kind")) and r.get("auth_kind") != "none"
+        r["has_secret"] = (bool(r.get("auth_kind"))
+                           and r.get("auth_kind") not in ("none", "cert"))
         r["extra_d"] = _extra(r)
         # THE HOSTNAME DEFERS TO THE ASSET, because `pam_targets.asset_id` was
         # a column with a writer (save_target) and NO READER anywhere in the
@@ -930,8 +939,16 @@ def save_target(tid: str, fields: dict, who: str) -> str:
     if not 1 <= port <= 65535:
         raise Refused("the port must be between 1 and 65535")
     auth_kind = (fields.get("auth_kind") or "none").strip()
-    if auth_kind not in ("key", "password", "none"):
+    if auth_kind not in ("key", "password", "cert", "none"):
         auth_kind = "none"
+    # A CERTIFICATE IS FOR SSH, AND FOR ONE LOGIN NAME. See app/sshca.py:
+    # nothing is stored, and each session gets a key signed for minutes.
+    if auth_kind == "cert":
+        if protocol != "ssh":
+            raise Refused("an EnvMap certificate signs SSH sign-ins only")
+        if not (fields.get("username") or "").strip():
+            raise Refused("a certificate is issued for a login name — set the "
+                          "username this target signs in as")
     extra = _clean_extra(protocol, fields)
 
     now, existing = _now(), _target_raw(tid) if tid else None
@@ -962,7 +979,7 @@ def save_target(tid: str, fields: dict, who: str) -> str:
                    else fields.get("secret")) or "")
     kept = (existing or {}).get("secret_sealed", "")
     was_kind = (existing or {}).get("auth_kind", "")
-    if auth_kind == "none":
+    if auth_kind in ("none", "cert"):
         sealed = ""
     elif not raw_secret and kept and moved:
         # A REDIRECTED TARGET NEVER RECEIVES THE OLD CREDENTIAL. Blank meant
@@ -1385,7 +1402,7 @@ SSH_TIMEOUT = 20
 _USER_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
-def ssh_shell(target: dict, rows: int = 24, cols: int = 100):
+def ssh_shell(target: dict, rows: int = 24, cols: int = 100, who: str = ""):
     """A pty running `ssh` into an SSH target, authenticated by the target's own
     brokered credential — a key or a password the person never sees.
 
@@ -1412,7 +1429,7 @@ def ssh_shell(target: dict, rows: int = 24, cols: int = 100):
         port = 22
     work = _term_scratch()
     try:
-        opts, penv = _ssh_auth(target, work)
+        opts, penv = _ssh_auth(target, work, who)
         penv["TERM"] = "xterm-256color"
         argv = ([env.SSH, "-tt"] + opts + ["-p", str(port)]
                 + [f"{user}@{addr}" if user else addr])
@@ -1430,7 +1447,7 @@ def ssh_shell(target: dict, rows: int = 24, cols: int = 100):
     return term
 
 
-def _ssh_auth(target: dict, work: str) -> tuple[list, dict]:
+def _ssh_auth(target: dict, work: str, who: str = "") -> tuple[list, dict]:
     """The ssh options and environment that carry a target's brokered credential.
 
     Lifted out of `ssh_shell` when file transfer arrived, because the SECOND
@@ -1476,6 +1493,20 @@ def _ssh_auth(target: dict, work: str) -> tuple[list, dict]:
             fh.write(key if key.endswith("\n") else key + "\n")
         opts += ["-i", keyfile, "-o", "IdentitiesOnly=yes",
                  "-o", "BatchMode=yes",
+                 "-o", "PreferredAuthentications=publickey"]
+    elif auth == "cert":
+        # A KEY MADE FOR THIS SESSION, SIGNED FOR MINUTES. Nothing about the
+        # target is a secret; see app/sshca.py. The identity names the person,
+        # and sshd writes it into its own log beside the login.
+        from . import sshca
+        try:
+            keyfile, cert = sshca.issue(
+                work, (target.get("username") or "").strip(),
+                f"envmap:{who or 'envmap'}:{target.get('id', '')}")
+        except sshca.CaError as e:
+            raise Refused(str(e)) from None
+        opts += ["-i", keyfile, "-o", f"CertificateFile={cert}",
+                 "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
                  "-o", "PreferredAuthentications=publickey"]
     elif auth == "password":
         password = secretbox.unseal(target.get("secret_sealed") or "")
@@ -2178,14 +2209,14 @@ def ssh_meta(tid: str) -> dict | None:
     return None
 
 
-def open_ssh(tid: str, rows: int = 24, cols: int = 100):
+def open_ssh(tid: str, rows: int = 24, cols: int = 100, who: str = ""):
     """A pty on an SSH target, native or from the Ansible inventory. An inventory
     host reuses ansible.host_shell so it authenticates with the group's key,
     exactly as the Ansible page did — one code path for the credential, two
     front doors to it."""
     row = _target_raw(tid)
     if row:
-        return ssh_shell(row, rows, cols)
+        return ssh_shell(row, rows, cols, who)
     inv = inventory_of(tid)
     if inv:
         return inventory_shell(tid, inv, rows, cols)

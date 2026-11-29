@@ -137,6 +137,18 @@ def conn(cid: str) -> dict:
     return next(c for c in store.all_virt() if c["id"] == cid)
 
 
+def mask_run(c: TestClient, ca: dict, cb: dict, vm: str) -> dict:
+    """One restart with the processor features both hosts share, followed to its end."""
+    r = c.post("/virt/migrate/cpumask", json={"c": ca["id"], "vm": vm, "node": "", "to": cb["id"]}).json()
+    if not r.get("ok"):
+        return {"state": "refused", "say": r.get("error", "")}
+    st, t0 = r["job"], time.time()
+    while st.get("state") not in ("done", "undone", "failed") and time.time() - t0 < 90:
+        time.sleep(0.5)
+        st = c.get(f"/virt/migrate/cpumask?id={st['id']}").json().get("job") or st
+    return st
+
+
 def moved(c: TestClient, r: dict, what: str) -> dict:
     check(f"{what}: started ({r.get('error') or r.get('needs') or r.get('problems')})", r.get("ok") and r.get("started"))
     job = wait_end(c, r.get("id", "")) if r.get("started") else {}
@@ -417,9 +429,58 @@ def main() -> int:
               and "cannot give up processor features" in said and "power it off and move it then" in said
               and "user_shstk" not in said)
         check("nothing was built on the other host for it", set(b.vms) == before)
-        b.cpu |= {"cpuid.amx_tile", "cpuid.avx512fp16", "cpuid.cet_ss"}
+        ways = r.get("ways") or {}
+        check(f"the refusal is not a dead end: it names the ways that remain ({ways})",
+              ways.get("off") is True and ways.get("mask") is False and isinstance(ways.get("instead"), list))
+        # on the free licence the API takes no change: no restart through it, and nothing is touched
+        st = mask_run(admin, ca, cb, "11")
+        check(f"a host on the free licence is not restarted with a mask through its API ({st.get('say')})",
+              st["state"] == "refused" and "free ESXi licence" in st["say"] and not a.vms["11"].get("extra"))
+        # the same host, licensed: one restart with the processor features both hosts share
+        from app import cpumask
+        cpumask.SHUT_WAIT, cpumask.UP_WAIT = 20, 20
+        a.read_only, a.licence = False, ("vSphere 8 Enterprise Plus", "esx.enterprisePlus.cpuPackage")
+        shell_road._lic.clear()
+        # (the stand-in's licensed API runs no guest commands, so the restart is asked for directly)
+        # a mask it already had, one on a feature this restart also hides: it must come back as it was
+        a.vms["11"].setdefault("extra", {}).update({"featMask.vm.cpuid.sha": "Max:0", "featMask.vm.cpuid.amx_tile": "Max:0"})
+        a.refuse_power_on = 1
+        st = mask_run(admin, ca, cb, "11")
+        check(f"when ESXi will not start it with the mask, the mask is taken back to the one it had, and it is started as it was ({st.get('say')})",
+              st["state"] == "undone" and a.vms["11"]["power"] == "poweredOn"
+              and {k: v for k, v in (a.vms["11"].get("extra") or {}).items() if k.startswith("featMask")}
+              == {"featMask.vm.cpuid.sha": "Max:0", "featMask.vm.cpuid.amx_tile": "Max:0"})
+        st = mask_run(admin, ca, cb, "11")
+        got = {k: v for k, v in (a.vms["11"].get("extra") or {}).items() if k.startswith("featMask")}
+        check(f"one restart: it hides what this host has and the other lacks, as Max:0, keeps a mask it had, and runs again ({st.get('say')}; {got})",
+              st["state"] == "done" and a.vms["11"]["power"] == "poweredOn"
+              and got == {"featMask.vm.cpuid.amx_tile": "Max:0", "featMask.vm.cpuid.avx512fp16": "Max:0",
+                          "featMask.vm.cpuid.cet_ss": "Max:0", "featMask.vm.cpuid.sha": "Max:0"})
+        check(f"the system no longer sees what was hidden ({g11.seen_flags()})",
+              "amx_tile" not in g11.seen_flags().split() and "avx512_fp16" not in g11.seen_flags().split()
+              and "avx2" in g11.seen_flags().split())
+        check("the restart is in the audit trail", audits("virt_vm_cpu_mask_done"))
+        free_licence(a)
+        shell_road._lic.clear()
         r = go(admin, ca, cb, "11", guest_user="root", guest_password=SECRET)
-        job = moved(admin, r, "the same VM, once the other host's processor offers the same")
+        job = moved(admin, r, "the same VM, after one restart with the processor features both hosts share")
+        new = next((v for v in b.vms.values() if v["name"] == "cpu-01"), {})
+        check(f"the new VM carries the mask, so it can come back while it runs ({new.get('extra')})",
+              (new.get("extra") or {}).get("featMask.vm.cpuid.amx_tile") == "Max:0")
+        # SSH off on a host worked through its shell: the page is told which, to offer the switch there
+        ssh_b = next(s for s in b.services if s["key"] == "TSM-SSH")
+        ssh_b["running"] = False
+        r = go(admin, ca, cb, "11")
+        check(f"a host whose SSH is off is named for the switch on the page ({(r.get('ways') or {}).get('ssh')})",
+              (r.get("ways") or {}).get("ssh") == [{"conn": cb["id"], "name": "free-b"}]
+              and any("SSH is switched off on free-b" in x for x in r.get("problems") or []))
+        r = admin.post("/virt/act", json={"action": "host.service", "c": cb["id"], "op": "start", "key": "TSM-SSH"}).json()
+        check(f"the switch is the host's own service start; a host that refuses it says why ({r})",
+              not r.get("ok") and r.get("error") and ssh_b["running"] is False)
+        b.read_only = False
+        r = admin.post("/virt/act", json={"action": "host.service", "c": cb["id"], "op": "start", "key": "TSM-SSH"}).json()
+        check(f"a host that takes it has SSH on ({r})", r.get("ok") and ssh_b["running"] is True)
+        free_licence(b)
         check("the page's list of moves carries a refusal's reason when there is one",
               "why" in admin.get("/virt/migrate/active").json().get("jobs", [{}])[0])
     finally:

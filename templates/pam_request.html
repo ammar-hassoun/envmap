@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% block crumbs %}<a href="/pam">Privileged Access</a> <span class="sep">/</span>
+  <b>{{ t.name }}</b>{% endblock %}
+{% block content %}
+{#- The gate when a target needs a second person's yes (app/pam_access.py).
+    Shows the request already filed, or the form to file one. A refused
+    request comes back here WITH what was typed -- the house rule for a form
+    the reader can fix. -#}
+<div class="page-head"><div>
+  <h1>Ask for access to {{ t.name }}</h1>
+  <p class="sub">A session on this target needs an approved access request.
+    Someone who may approve it says yes, and the access is open for the time
+    you ask for, starting when they approve.</p>
+</div></div>
+
+{% if err %}<div class="flash err">{{ err }}</div>{% endif %}
+{% if msg %}<div class="flash">{{ msg }}</div>{% endif %}
+
+{% if waiting %}
+<div class="card"><div class="card-b">
+  <p style="margin:0 0 8px;">Your request is <b>waiting for a decision</b>:
+    {{ waiting.minutes }} minutes, “{{ waiting.reason }}”.</p>
+  <p class="dim" style="margin:0 0 10px;">An approver sees it under
+    <a href="/pam?sec=requests">Privileged Access → Requests</a>. Come back to
+    this target once it is approved.</p>
+  <form method="post" action="/pam/requests/{{ waiting.id }}/cancel">
+    <button class="btn btn-ghost" type="submit">Withdraw the request</button>
+  </form>
+</div></div>
+{% else %}
+<form method="post" action="/pam/requests/new" class="card">
+  <input type="hidden" name="tid" value="{{ t.id }}">
+  <div class="card-b">
+    <div class="field-row"><label>reason</label>
+      <div><textarea name="reason" required minlength="4" rows="3" maxlength="300"
+             spellcheck="false" placeholder="what you are going to do on this host"
+             style="width:100%;box-sizing:border-box;resize:vertical;">{{ form.reason or '' }}</textarea>
+        <div class="sec-note">The approver reads this. It is also kept with every
+          session you open under the approval.</div>
+      </div></div>
+    <div class="field-row"><label>ticket URL</label>
+      <div><input type="url" name="ticket" required value="{{ form.ticket or '' }}"
+             spellcheck="false" autocomplete="off"
+             placeholder="https://jira.example.com/browse/INC-4821">
+        <div class="sec-note">The change or incident this access is for.</div>
+      </div></div>
+    <div class="field-row"><label>for how long</label>
+      <div><select name="minutes" required>
+          <option value="" disabled {% if not form.minutes %}selected{% endif %}>choose how long…</option>
+          {% for mins, label in session_times %}
+          <option value="{{ mins }}" {% if form.minutes|string == mins|string %}selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+        <div class="sec-note">Counted from the moment it is approved. Sessions
+          you open end when it does.</div>
+      </div></div>
+    <div class="actions" style="margin-top:6px;">
+      <button type="submit" style="padding:6px 16px;font-size:12.5px;">Ask for access</button>
+      <a class="btn btn-ghost" href="/pam" style="padding:6px 16px;font-size:12.5px;">Cancel</a>
+    </div>
+  </div>
+</form>
+{% endif %}
+
+{% if last %}
+<p class="dim" style="margin-top:10px;">Your last request for this target was
+  <b>{{ 'withdrawn' if last.state == 'cancelled' else last.state }}</b>{% if last.decided_by %} by {{ last.decided_by }}{% endif %}{% if last.note %}: “{{ last.note }}”{% endif %}.</p>
+{% endif %}
+{% endblock %}

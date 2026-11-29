@@ -327,7 +327,11 @@ def _setting(key: str) -> dict:
 # two are — so a lost key reads as Microsoft sign-in switched off until an
 # administrator types it in again, while the local accounts that bootstrap the
 # portal keep working.
-SEALED_SETTINGS = ("smtp", "assistant", "sso")
+# "oidc" for the same reason as "sso": its client secret completes the code
+# exchange as this portal (app/oidc.py).
+# "pam_ssh_ca" is the SSH certificate authority's private key: whoever holds it
+# can sign their way into every host that trusts it (app/sshca.py).
+SEALED_SETTINGS = ("smtp", "assistant", "sso", "oidc", "pam_ssh_ca")
 
 
 def _seal_existing(c) -> None:

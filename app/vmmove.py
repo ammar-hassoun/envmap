@@ -205,6 +205,24 @@ def may_move(user, src_conn: dict, dst_conn: dict) -> str:
     return ""
 
 
+def hosts_for(user, src_caps: set, flags: list, skip: tuple, most: int = 16) -> list:
+    """The other ESXi hosts this person may move to whose processor offers
+    everything this running system uses: [{"conn", "name"}]. A host that
+    cannot be read is left out, never offered on a guess."""
+    out = []
+    for c in store.all_virt()[:64]:
+        if len(out) >= most or c.get("id") in skip or virtops.flavor(c) != "esxi":
+            continue
+        if virtops.manage_why(c) or virtops.may_why(user, "admin", c.get("pid") or ""):
+            continue
+        try:
+            if not moveside.cpu_lack(src_caps, moveside.Esxi(c).cpu_caps(), flags):
+                out.append({"conn": c["id"], "name": c.get("name", "")})
+        except (VirtError, KeyError, ValueError):
+            continue
+    return sorted(out, key=lambda h: h["name"].lower())
+
+
 # ── the guest's own sign-in ────────────────────────────────────
 def saved_signin(conn: dict | None) -> dict:
     """The sign-in kept on a standalone ESXi connection for its VMs' own
@@ -375,6 +393,8 @@ def check(user, form: dict) -> dict:
             p_, n_ = s_.preflight()
             problems += p_
             notes += n_
+    ssh_off = [{"conn": c_["id"], "name": c_.get("name", "")} for s_, c_ in ((src, src_conn), (dst, dst_conn))
+               if getattr(s_, "ssh_off", False)]
     same_vm = (src_conn["id"] == dst_conn["id"] and virtops.flavor(dst_conn) == "esxi")
     if same_vm:
         problems.append("the source and the target are the same ESXi host")
@@ -419,13 +439,21 @@ def check(user, form: dict) -> dict:
     # hosts both say what they offer, and the guest says what it sees: said
     # here, before anything is built (first seen on real hosts, 28 November
     # 2026: found only by the receiver, 40 seconds and a whole new VM later).
+    ways: dict = {}
     if not off and src.flavor == "esxi" and dst.flavor == "esxi" and not same_vm and g.get("flags"):
         try:
-            lack = moveside.cpu_lack(src.cpu_caps(), dst.cpu_caps(), g["flags"].split())
+            src_caps = src.cpu_caps()
+            lack = moveside.cpu_lack(src_caps, dst.cpu_caps(), g["flags"].split())
         except VirtError as e:
             lack = []
             notes.append(f"the two hosts' processors could not be compared: {e}")
         if lack:
+            # the two ways out, so the refusal is not a dead end: the hosts that
+            # can take it running, and moving it powered off (any host)
+            ways = {"instead": hosts_for(user, src_caps, g["flags"].split(), (src_conn["id"], dst_conn["id"])),
+                    "off": True,
+                    # one restart with the features both hosts share: a host whose API takes changes only
+                    "mask": getattr(src, "road", "") == "api"}
             a, b = src.cpu_model(), dst.cpu_model()
             problems.append(
                 f"{dst_conn.get('name', 'the new host')}'s processor" + (f" ({b})" if b else "")
@@ -571,6 +599,7 @@ def check(user, form: dict) -> dict:
                      "started on Proxmox may not run; then you confirm it on the new VM's console")
     name = facts["name"]
     return {"ok": not problems, "problems": problems, "notes": notes, "mode": "off" if off else "live",
+            "ways": {**ways, **({"ssh": ssh_off} if ssh_off else {})},
             "src": {"conn": src_conn["id"], "conn_name": src_conn.get("name", ""), "flavor": src.flavor,
                     "iso_storage": src_iso, "helper_store": helper_store,
                     "node": str(form.get("node", "")), "vm": str(form.get("vm", "")), "name": name,

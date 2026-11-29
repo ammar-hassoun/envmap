@@ -340,6 +340,7 @@ class EsxiShell:
                 "secure_boot": False, "enter_setup": False, "uptime": 0, "snapshots": [], "current": "",
                 "devices": devices, "vmx": f"[{m.group(1)}] {m.group(2)}", "hw": f"vmx-{v['virtualHW.version']}",
                 "layout": "acpiHostBridges" if v.get("chipset.motherboardLayout") == "acpi" else "i440bxHostBridge",
+                "extra": {k: val for k, val in v.items() if k.startswith("featMask.")},
                 "vmx_keys": v}
         return moid
 
@@ -652,6 +653,12 @@ class Guest:
             return 0, (m.group(1) + "\n").encode() + self.files[path][:int(m.group(2))], ""
         return 127, b"", "not a command this guest was expected to be sent\n"
 
+    def seen_flags(self) -> str:
+        """The processor features as this system sees them: what its VM's mask hid at its last power-on is gone."""
+        vm = (getattr(self.src, "vms", {}) or {}).get(str(getattr(self, "src_moid", ""))) or {}
+        hid = {re.sub(r"[^a-z0-9]", "", f) for f in vm.get("cpu_mask") or set()}
+        return " ".join(f for f in self.flags.split() if re.sub(r"[^a-z0-9]", "", f.lower()) not in hid)
+
     def script(self, script: str) -> tuple[int, str]:
         script = script.strip()
         if 'echo "arch=' in script:
@@ -660,7 +667,7 @@ class Guest:
                        "iptool=/usr/sbin/ip\ngzip=/usr/bin/gzip\nnm=/usr/bin/nmcli\nos=AlmaLinux 9.4 (Seafoam Ocelot)\n"
                        "selinux=unconfined_u:unconfined_r:unconfined_t:s0\nmount=plain /dev/sda2\nroot=/dev/sda2\n"
                        "defroute=default via 10.20.0.1 dev ens192\nbusy=0\n"
-                       + (f"flags= {self.flags}\n" if getattr(self, "flags", "") else ""))
+                       + (f"flags= {self.seen_flags()}\n" if getattr(self, "flags", "") else ""))
         self.scripts.append(script)
         if "gzip -dc /tmp/envmove.gz" in script:
             data = gzip.decompress(self.files.get("/tmp/envmove.gz", b""))

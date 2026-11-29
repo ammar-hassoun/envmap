@@ -136,7 +136,8 @@ ARG VERSION=0.0.0-dev
 LABEL org.opencontainers.image.title="config-portal" \
       org.opencontainers.image.description="Self-hosted DevOps control plane: GitOps config, clusters, pipelines, security, logs" \
       org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.licenses="Apache-2.0"
+      org.opencontainers.image.licenses="Apache-2.0" \
+      io.modelcontextprotocol.server.name="io.github.ammar-hassoun/envmap"
 
 # git for the repositories, ca-certificates so HTTPS remotes verify, and
 # openssh-client because the portal offers ssh as a repository protocol and git

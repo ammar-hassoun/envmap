@@ -8,7 +8,7 @@
     credential is brokered — the vault holds it, the person never sees it — and
     every live session is recorded and audited. SOPs are the runbooks the
     terminal shows beside the shell. -#}
-{% set cur = sec if sec in ('targets', 'sessions', 'active', 'sops') else 'targets' %}
+{% set cur = sec if sec in ('targets', 'sessions', 'active', 'sops', 'requests') else 'targets' %}
 {% set PROTO_ICON = {'ssh':'square-terminal','rdp':'layout-grid','vnc':'layout-grid',
     'http':'globe','https':'globe','postgres':'database','mysql':'database'} %}
 
@@ -50,7 +50,9 @@
      {'key': 'active', 'label': 'Active', 'count': active|length,
       'icon': 'zap'},
      {'key': 'sops', 'label': 'SOPs', 'count': sop_count,
-      'icon': 'clipboard-list'}], wide=true) }}
+      'icon': 'clipboard-list'},
+     {'key': 'requests', 'label': 'Requests', 'count': req_count,
+      'icon': 'key-round'}], wide=true) }}
 
 {# Every tile opens exactly what it counts. #}
 <div class="ex-tiles">
@@ -425,6 +427,10 @@ window.pamRowFilter = function (q, rows, count, none) {
 {# ── SOPs ──────────────────────────────────────────────────── #}
 {% elif cur == 'sops' %}
 {% include "_pam_sops.html" %}
+
+{# ── Access requests ───────────────────────────────────────── #}
+{% elif cur == 'requests' %}
+{% include "_pam_requests.html" %}
 
 {# ── Active ────────────────────────────────────────────────── #}
 {% else %}

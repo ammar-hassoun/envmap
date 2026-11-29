@@ -5,6 +5,8 @@
 [![Release](https://img.shields.io/github/v/release/ammar-hassoun/envmap?label=release)](https://github.com/ammar-hassoun/envmap/releases)
 [![Licence](https://img.shields.io/badge/licence-Apache--2.0-blue)](LICENSE)
 [![Docs](https://img.shields.io/badge/docs-envmap.tech-0b7285)](https://envmap.tech/docs/)
+[![AlternativeTo](https://img.shields.io/badge/AlternativeTo-EnvMap-0C9EF0)](https://alternativeto.net/software/envmap/about/)
+[![Glama MCP server](https://glama.ai/mcp/servers/ammar-hassoun/envmap/badges/score.svg)](https://glama.ai/mcp/servers/ammar-hassoun/envmap)
 
 [Website](https://envmap.tech) · [Docs](https://envmap.tech/docs/) · [See the demo](https://envmap.tech/demo/) · [Walk the 3D city](https://envmap.tech/play/) · [Blog](https://envmap.tech/blog/) · [Discussions](https://github.com/ammar-hassoun/envmap/discussions)
 

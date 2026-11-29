@@ -1,0 +1,24 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json",
+  "name": "io.github.ammar-hassoun/envmap",
+  "title": "EnvMap",
+  "description": "Self-hosted DevOps control plane: Kubernetes, GitOps, pipelines, certificates and hypervisors.",
+  "websiteUrl": "https://envmap.tech/docs/ai/mcp/",
+  "repository": {
+    "url": "https://github.com/ammar-hassoun/envmap",
+    "source": "github"
+  },
+  "version": "0.7.79",
+  "packages": [
+    {
+      "registryType": "oci",
+      "registryBaseUrl": "https://ghcr.io",
+      "identifier": "ammar-hassoun/devops-portal",
+      "version": "0.7.79",
+      "transport": {
+        "type": "streamable-http",
+        "url": "http://localhost:8471/mcp"
+      }
+    }
+  ]
+}

@@ -831,7 +831,7 @@ def test_closed(admin: TestClient, ca: dict, cb: dict, a: FakeEsxi, b: FakeEsxi,
     seen = len([1 for h, _u, _c in world.seen if h == "localhost"])
     got = problems()
     check(f"SSH switched off on the host: said so, with where to start it ({got})",
-          any("SSH is switched off on free-b" in p and "TSM-SSH" in p and "EnvMap cannot" in p for p in got))
+          any("SSH is switched off on free-b" in p and "TSM-SSH" in p and "button below" in p for p in got))
     check("and the host is not tried while it says its SSH is off", len([1 for h, _u, _c in world.seen if h == "localhost"]) == seen)
     ssh_b["running"] = True
     sb.up = False

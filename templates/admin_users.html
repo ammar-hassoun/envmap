@@ -190,7 +190,7 @@ document.getElementById('invcopy').addEventListener('click', function () {
           {%- endif %}</td>
         <td class="wrap">
           {%- if sso %}<span class="cl-mark" style="color:var(--accent-ink);"
-            >Microsoft</span>
+            >single sign-on</span>
           {%- elif st %}<span class="cl-mark" style="color:{{ {'active':'var(--ok-ink)',
                 'invited':'var(--accent-ink)', 'no-mfa':'var(--warn-ink)',
                 'stalled':'var(--danger-ink)',
@@ -253,7 +253,7 @@ document.getElementById('invcopy').addEventListener('click', function () {
             <input type="password" name="password" autocomplete="new-password"
                    placeholder="leave blank to keep"></div>
           {% elif sso %}
-          <div class="sec-note">This account signs in with Microsoft, so it has
+          <div class="sec-note">This account signs in with single sign-on, so it has
             no password to set.</div>
           {% endif %}
           <div class="field-row"><label>disabled</label>
@@ -351,6 +351,65 @@ document.getElementById('invcopy').addEventListener('click', function () {
       </form>
   </div></div>
 </details>
+
+{# ── Any OpenID Connect provider (app/oidc.py) ── #}
+<div class="card" id="oidc">
+  <div class="card-h">Sign in with another provider (OpenID Connect)
+    <span class="hint">{{ 'enabled · ' ~ oidc_cfg.label if oidc_cfg.enabled else 'off' }}</span></div>
+  <form method="post" action="/admin/oidc" class="card-b">
+    {% if oidc_msg %}<div class="flash">✓ {{ oidc_msg }}</div>{% endif %}
+    {% if oidc_err %}<div class="flash err">⚠ {{ oidc_err }}</div>{% endif %}
+    <div class="sec-note" style="margin:0 0 10px;">Okta, Keycloak, Google
+      Workspace, Auth0, Authentik or any provider with an OpenID Connect
+      discovery document. Register EnvMap there as a web application with the
+      redirect URI below, then fill this in. Local accounts keep working
+      either way.</div>
+    <div class="field-row"><label>on</label>
+      <div><label><input type="checkbox" name="enabled" {% if oidc_form.enabled %}checked{% endif %}>
+        show “Sign in with …” on the sign-in page</label></div></div>
+    <div class="field-row"><label>button name</label>
+      <div><input type="text" name="label" maxlength="40" value="{{ oidc_form.label or '' }}"
+             placeholder="Okta">
+        <div class="sec-note">Shown as “Sign in with <i>this</i>”.</div></div></div>
+    <div class="field-row"><label>issuer</label>
+      <div><input type="url" name="issuer" value="{{ oidc_form.issuer or '' }}"
+             spellcheck="false" placeholder="https://your-org.okta.com">
+        <div class="sec-note">The provider's issuer address. EnvMap reads its
+          <code>/.well-known/openid-configuration</code> and checks that it names
+          this same issuer.</div></div></div>
+    <div class="field-row"><label>client ID</label>
+      <div><input type="text" name="client_id" value="{{ oidc_form.client_id or '' }}"
+             spellcheck="false" autocomplete="off"></div></div>
+    <div class="field-row"><label>client secret</label>
+      <div><input type="password" name="client_secret" value="" data-nosave autocomplete="new-password"
+             placeholder="{{ 'stored — type to replace' if oidc_cfg.client_secret else '' }}">
+        <div class="sec-note">Stored sealed, never shown again.</div></div></div>
+    <div class="field-row"><label>email domains</label>
+      <div><input type="text" name="domains" value="{{ oidc_form.domains_text or '' }}"
+             spellcheck="false" placeholder="example.com, example.org">
+        <div class="sec-note"><b>Required.</b> Only addresses at these domains
+          may sign in. Without it, anybody with an account at a public provider
+          such as Google could.</div></div></div>
+    <div class="field-row"><label>new people</label>
+      <div><label><input type="checkbox" name="auto_create" {% if oidc_form.auto_create %}checked{% endif %}>
+        give a first-time sign-in a <b>user</b> account automatically</label>
+        <div class="sec-note">Off: only people who already have an account here
+          can sign in this way. Roles are always granted here, by an
+          administrator.</div></div></div>
+    <div class="field-row"><label>MFA</label>
+      <div><label><input type="checkbox" name="local_mfa" {% if oidc_form.local_mfa %}checked{% endif %}>
+        also ask for EnvMap's authenticator code</label>
+        <div class="sec-note">Off: the provider's own MFA policy is relied on,
+          as with Microsoft sign-in. Turn on if the provider does not enforce
+          MFA.</div></div></div>
+    <div class="field-row"><label>redirect URI</label>
+      <div><code>{{ oidc_redirect }}</code>
+        <input type="url" name="redirect_override" value="{{ oidc_form.redirect_override or '' }}"
+               spellcheck="false" placeholder="only if the address above is wrong" style="margin-top:6px;">
+        <div class="sec-note">Register this exact address at the provider.</div></div></div>
+    <div class="actions"><button type="submit">Save &amp; test</button></div>
+  </form>
+</div>
 
 {# ── Microsoft sign-in: a switch, and a dialog only when you ask for it ── #}
 <div class="card">

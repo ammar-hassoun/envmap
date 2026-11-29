@@ -465,6 +465,16 @@ class Esxi:
                 out.add(str(o["key"]))
         return out
 
+    def featmask(self) -> dict:
+        """The VM's processor feature mask (featMask.vm.cpuid.*): carried to
+        the new VM, so a VM restarted with the features two hosts share can
+        move back as it came (see app/cpumask.py)."""
+        from . import cpumask
+        try:
+            return cpumask.current(self.es, self.moid) if self.moid else {}
+        except VirtError:
+            return {}
+
     def cpu_model(self) -> str:
         try:
             return str(E.host_detail(self.es).get("cpu_model") or "")
@@ -511,6 +521,7 @@ class Esxi:
                 "memory_mb": d.get("memory_mb") or 512, "firmware": d.get("firmware") or "bios",
                 "guest_id": d.get("guest_id", ""), "hw_version": d.get("hw_version", ""),
                 "layout": self.layout(),
+                "featmask": self.featmask(),
                 "datastore": re.sub(r"^\[([^\]]+)\].*$", r"\1", d.get("vmx", "")),
                 "disks": disks, "cdroms": d["cdroms"], "nics": nics, "blockers": why,
                 "blockers_off": off, "notes_off": off_notes,
@@ -873,6 +884,8 @@ def esxi_spec(src: dict, *, name: str, datastore: str, nets: list[dict], transfe
                                         "</allowGuestControl><connected>false</connected></connectable>"
                                         f"<addressType>manual</addressType><macAddress>{mac_ok(transfer['dst_mac'])}"
                                         "</macAddress></device>"))
+    if src["flavor"] == "esxi":
+        extra += sorted((src.get("featmask") or {}).items())
     ver = src.get("hw_version") if src["flavor"] == "esxi" and re.match(r"^vmx-\d+$", src.get("hw_version") or "") else ""
     opts = "".join(f"<extraConfig><key>{_x(k)}</key><value xsi:type=\"xsd:string\">{_x(v)}</value></extraConfig>"
                    for k, v in extra)

@@ -1,0 +1,125 @@
+{#- Access requests: what I asked for, and what is waiting for my yes.
+    See app/pam_access.py. A request's state "expired" is the clock's word,
+    never a stored one. -#}
+{% set states = {'pending': ('pill-pending', 'waiting'),
+                 'approved': ('pill-success', 'approved'),
+                 'denied': ('pill-failed', 'denied'),
+                 'cancelled': ('pill-cancelled', 'withdrawn'),
+                 'expired': ('pill-unknown', 'expired')} %}
+{% macro state_pill(r) -%}
+  {%- set s = states.get(r.state, ('pill-unknown', r.state)) -%}
+  <span class="{{ s[0] }}">{{ s[1] }}</span>
+  {%- if r.state == 'approved' %} <span class="dim">{{ (r.seconds_left // 60) + 1 }} min left</span>{% endif -%}
+{%- endmacro %}
+
+{% if approval_mode == 'off' %}
+<div class="flash">Access requests are switched off on this installation: a
+  session opens without anybody's approval. An administrator turns them on in
+  <a href="/settings/pam">Settings → Privileged Access</a>, for production
+  targets or for every target.</div>
+{% endif %}
+
+{% if may_approve %}
+<div class="card">
+  <div class="card-h">Waiting for a decision
+    <span class="hint">approve or deny other people's requests for the targets
+      your role reaches — never your own</span></div>
+  {% if req_pending %}
+  <div class="card-b" style="padding:0 0 6px;overflow-x:auto;">
+    <table class="jenkins">
+      <thead><tr><th>Who</th><th>Target</th><th>For</th><th>Reason</th>
+        <th>Ticket</th><th>Asked</th><th class="actcol no-sort">Decision</th></tr></thead>
+      <tbody>
+      {% for r in req_pending %}
+      <tr id="rq-{{ r.id }}">
+        <td>{{ r.who }}</td>
+        <td><a href="/pam/targets/{{ r.target_id }}">{{ r.target_name }}</a></td>
+        <td>{{ r.minutes }} min</td>
+        <td style="max-width:320px;">{{ r.reason }}</td>
+        <td>{% if r.ticket %}<a href="{{ r.ticket }}" target="_blank" rel="noopener noreferrer">ticket ↗</a>{% endif %}</td>
+        <td data-sort="{{ r.created }}">{{ r.created|replace('T', ' ')|replace('Z', '') }}</td>
+        <td class="actcol">
+          {% if r.who|lower == me_email|lower %}
+          <span class="dim">yours — another approver decides</span>
+          {% else %}
+          <form method="post" action="/pam/requests/{{ r.id }}/decide" class="actrow oneline"
+                style="display:flex;gap:5px;align-items:center;">
+            <input type="text" name="note" maxlength="300" placeholder="note (optional)"
+                   style="width:150px;">
+            <button class="abtn go" type="submit" name="action" value="approve">approve</button>
+            <button class="abtn danger" type="submit" name="action" value="deny">deny</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="card-b"><span class="dim">Nothing is waiting.</span></div>
+  {% endif %}
+</div>
+{% endif %}
+
+<div class="card">
+  <div class="card-h">My requests
+    <span class="hint">ask for access on a target's page, or from the gate when
+      you try to connect</span></div>
+  {% if req_mine %}
+  <div class="card-b" style="padding:0 0 6px;overflow-x:auto;">
+    <table class="jenkins">
+      <thead><tr><th>Target</th><th>For</th><th>Reason</th><th>State</th>
+        <th>Decided by</th><th>Note</th><th class="actcol no-sort"></th></tr></thead>
+      <tbody>
+      {% for r in req_mine %}
+      <tr id="rq-{{ r.id }}">
+        <td><a href="/pam/targets/{{ r.target_id }}">{{ r.target_name }}</a></td>
+        <td>{{ r.minutes }} min</td>
+        <td style="max-width:320px;">{{ r.reason }}</td>
+        <td>{{ state_pill(r) }}</td>
+        <td>{{ r.decided_by or '—' }}</td>
+        <td style="max-width:240px;">{{ r.note or '' }}</td>
+        <td class="actcol">
+          <form method="post" action="/pam/requests/{{ r.id }}/cancel" class="actrow oneline">
+            <button class="abtn" type="submit"
+                    {% if r.state not in ('pending', 'approved') %}disabled
+                    title="this request is {{ r.state }}"{% endif %}>
+              {{ 'end it' if r.state == 'approved' else 'withdraw' }}</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="card-b"><span class="dim">You have not asked for access yet.</span></div>
+  {% endif %}
+</div>
+
+{% if may_approve and req_recent %}
+<div class="card">
+  <div class="card-h">Decided recently
+    <span class="hint">the record of who said yes or no, and to what</span></div>
+  <div class="card-b" style="padding:0 0 6px;overflow-x:auto;">
+    <table class="jenkins">
+      <thead><tr><th>Who</th><th>Target</th><th>For</th><th>State</th>
+        <th>Decided by</th><th>When</th><th>Note</th></tr></thead>
+      <tbody>
+      {% for r in req_recent %}
+      <tr>
+        <td>{{ r.who }}</td>
+        <td><a href="/pam/targets/{{ r.target_id }}">{{ r.target_name }}</a></td>
+        <td>{{ r.minutes }} min</td>
+        <td>{{ state_pill(r) }}</td>
+        <td>{{ r.decided_by or '—' }}</td>
+        <td data-sort="{{ r.decided }}">{{ (r.decided or '')|replace('T', ' ')|replace('Z', '') }}</td>
+        <td style="max-width:240px;">{{ r.note or '' }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}

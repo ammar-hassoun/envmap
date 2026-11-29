@@ -104,6 +104,21 @@
             work before the session opens. All three are stored on the recording
             and written to the audit trail beside the connect.</div>
         </div></div>
+      <div class="field-row"><label>approval before access</label>
+        <div>
+          <select name="require_approval">
+            <option value="off"    {% if cfg.require_approval == 'off' %}selected{% endif %}>not required</option>
+            <option value="prod"   {% if cfg.require_approval == 'prod' %}selected{% endif %}>required on production targets</option>
+            <option value="always" {% if cfg.require_approval == 'always' %}selected{% endif %}>required on every target</option>
+          </select>
+          <div class="sec-note">When required, the operator <b>asks for access</b>
+            (a reason, a ticket and how long) and somebody holding
+            <b>Privileged Access: approve</b> says yes or no under
+            <a href="/pam?sec=requests">Requests</a>. Nobody approves their own.
+            The access is open from the approval for the time asked, and every
+            session opened in it ends when it does. Give at least one person
+            the approve permission before turning this on.</div>
+        </div></div>
 
       <div class="field-row"><label>desktop clipboard</label>
         <div>
@@ -500,4 +515,42 @@
     {% endif %}
   </div>
 </form>
+
+{#- THE SSH CERTIFICATE AUTHORITY (app/sshca.py). Its own forms, outside the
+    settings form above: making or replacing it is an act, not a setting. -#}
+<div class="card" id="ssh-ca">
+  <div class="card-h">SSH certificate authority
+    <span class="hint">for targets whose credential is “EnvMap certificate” — nothing stored</span></div>
+  <div class="card-b">
+    {% if ca.public %}
+    <div class="sec-note" style="margin:0 0 8px;">Each session on such a target
+      gets a new key with a certificate valid for {{ ca_minutes }} minutes, for
+      the target's username only, naming the EnvMap user (sshd logs it). A host
+      trusts this authority by having its public key in
+      <code>TrustedUserCAKeys</code>:</div>
+    <pre style="white-space:pre-wrap;word-break:break-all;font-size:12px;margin:0 0 8px;">{{ ca.public }}</pre>
+    <div class="sec-note" style="margin:0 0 8px;">On each host, as root:</div>
+    <pre style="white-space:pre-wrap;word-break:break-all;font-size:12px;margin:0 0 8px;">echo '{{ ca.public }}' &gt; /etc/ssh/envmap_ca.pub
+echo 'TrustedUserCAKeys /etc/ssh/envmap_ca.pub' &gt;&gt; /etc/ssh/sshd_config
+systemctl reload sshd    # or: systemctl reload ssh</pre>
+    <div class="sec-note">Fingerprint <code>{{ ca.fingerprint }}</code>, made
+      {{ ca.created }}{% if ca.created_by %} by {{ ca.created_by }}{% endif %}.</div>
+    <form method="post" action="/settings/pam/ssh-ca" style="margin-top:10px;">
+      <input type="hidden" name="action" value="replace">
+      <button class="btn btn-ghost" type="submit"
+              data-confirm="Replace the certificate authority? Every host that trusts the current one will refuse EnvMap certificates until it is given the new public key.">
+        Replace the authority…</button>
+    </form>
+    {% else %}
+    <div class="sec-note" style="margin:0 0 10px;">None yet. Create one to offer
+      <b>EnvMap certificate</b> as a target's credential: EnvMap then signs a
+      short-lived certificate for every session instead of storing a password
+      or key. Its private key is stored sealed and never shown.</div>
+    <form method="post" action="/settings/pam/ssh-ca">
+      <input type="hidden" name="action" value="create">
+      <button type="submit">Create the certificate authority</button>
+    </form>
+    {% endif %}
+  </div>
+</div>
 {% endblock %}

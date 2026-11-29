@@ -227,6 +227,15 @@ AREAS = {
     "pam_connect": ("Privileged Access: connect", "opening a live session on a "
                     "target — an interactive shell or desktop as the brokered "
                     "credential", ()),
+    # SAYING YES TO SOMEBODY ELSE'S SESSION. When `require_approval` is on, a
+    # session on a governed target needs an approved access request, and this
+    # is who may approve one -- on the targets their role reaches, and never
+    # their own (app/pam_access.py). Escalating: an approval is a production
+    # session handed to someone. Not backfilled: nobody held it before it
+    # existed, and the feature is off until a setting turns it on.
+    "pam_approve": ("Privileged Access: approve", "approving or denying other "
+                    "people's access requests for the targets the role "
+                    "reaches — never one's own", ()),
     # REMOVING A RECORD IS NEVER PART OF THE GRANT THAT USES IT. With only the
     # read-only `pam` area a role could delete any target by id -- one outside
     # its own scope included -- and an unconfined `pam` + `pam_connect` role
@@ -267,7 +276,8 @@ ALWAYS = ("/me", "/logout", "/healthz", "/static", "/icons", "/login",
 # read the portal's own filesystem and write anywhere its hosts allow, so
 # somebody holding it can reach whatever the portal holds.
 ESCALATING = frozenset({"settings", "users", "manage", "ansible_run",
-                        "terraform_apply", "pam_connect", "pam_delete",
+                        "terraform_apply", "pam_connect", "pam_approve",
+                        "pam_delete",
                         "pam_sops", "pam_targets", "certs_delete",
                         "clouds_act", "virt_console", "virt_power",
                         "virt_admin", "bmc_console", "bmc_power",
@@ -436,7 +446,8 @@ def counts() -> dict:
 # own check read. Users, roles and the audit log stay: the PAM needs them.
 # `settings` stays because Settings -> Privileged Access and Email live there;
 # main.py narrows /settings to the pages a PAM uses.
-PAM_ONLY_AREAS = frozenset({"pam", "pam_targets", "pam_connect", "pam_delete",
+PAM_ONLY_AREAS = frozenset({"pam", "pam_targets", "pam_connect",
+                            "pam_approve", "pam_delete",
                             "pam_sops", "users", "audit", "settings"})
 
 

@@ -121,6 +121,7 @@
         <select name="auth_kind" id="authkind" style="max-width:320px;">
           <option value="password" {% if t and t.auth_kind == 'password' %}selected{% endif %}>password</option>
           <option value="key" {% if t and t.auth_kind == 'key' %}selected{% endif %}>SSH private key</option>
+          <option value="cert" {% if t and t.auth_kind == 'cert' %}selected{% endif %}>EnvMap certificate — nothing stored (SSH)</option>
           <option value="none" {% if not t or t.auth_kind in ('','none') %}selected{% endif %}>none — the portal brokers no secret</option>
         </select>
         {% if cred_err %}<span class="note tgt-err" role="alert">⚠ {{ cred_err }}.</span>{% endif %}
@@ -142,6 +143,17 @@
             form still posts one value and the server keeps one code path —
             nothing new reaches the wire, and no upload endpoint exists to
             secure. -#}
+        {#- A CERTIFICATE IS ISSUED, NOT STORED. See app/sshca.py. -#}
+        <span class="note" id="cert-note" style="display:none;">Each session gets a
+          new key with a certificate valid for {{ cert_minutes }} minutes, signed by
+          this portal's SSH certificate authority for the <b>username</b> above.
+          Nothing is stored for this target. The host trusts the authority with
+          one line in sshd's configuration
+          (<code>TrustedUserCAKeys</code>){% if not ca_ready %} — <b>no
+          authority exists yet</b>: an administrator creates it in
+          <a href="/settings/pam#ssh-ca">Settings → Privileged Access</a>{% else %};
+          the key to put there is in
+          <a href="/settings/pam#ssh-ca">Settings → Privileged Access</a>{% endif %}.</span>
         <div id="key-pick" style="display:none;margin-top:6px;align-items:center;gap:8px;">
           <input type="file" id="keyFile" hidden>
           <button type="button" class="abtn" id="keyBrowse">choose a key file…</button>
@@ -357,6 +369,7 @@
     key.style.display = k === 'key' ? '' : 'none';
     // `flex`, not '': the picker is a row of a button and a note.
     document.getElementById('key-pick').style.display = k === 'key' ? 'flex' : 'none';
+    document.getElementById('cert-note').style.display = k === 'cert' ? '' : 'none';
   }
   // READ IN THE BROWSER, dropped into the field the form already posts. No
   // upload endpoint exists for this and none is wanted: a private key is the

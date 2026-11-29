@@ -284,6 +284,7 @@ class ColdEsxi(FakeEsxi):
         vm["devices"] = [{"type": "VirtualPCIController", "key": 100}]
         vm["firmware"] = _t(cfg, "firmware") or "bios"
         vm["notes"] = _t(cfg, "annotation")
+        vm["extra"] = {_t(e, "key"): _t(e, "value") for e in cfg if _l(e.tag) == "extraConfig"}
         vm["hw"] = _t(cfg, "version") or "vmx-21"
         # what ESXi 8 does: hardware 20 and later gets the newer layout unless the caller names one
         vm["layout"] = _t(cfg, "motherboardLayout") or (
