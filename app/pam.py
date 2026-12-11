@@ -360,6 +360,12 @@ DEFAULTS = {"enabled": (os.environ.get("PORTAL_PAM", "") or "").strip().lower()
             # an upgrade must not lock every operator out of production until
             # somebody has been given the approver grant.
             "require_approval": "off",    # off | prod | always
+            # THE COMMAND LINE (`emsh`, app/cli.py). On by default: it is the
+            # same door as the browser's terminal -- the same permission, the
+            # same gates, the same recording -- reached from a terminal. An
+            # installation that wants its people in the browser only turns it
+            # off, and every terminal sign-in stops working at once.
+            "cli_enabled": True,
             "idle_timeout": 1800,         # seconds with no input before close; 0 off
             "max_duration": 0,            # hard cap on a session's length; 0 off
             "max_concurrent": 0,          # live sessions one person may hold; 0 off
@@ -444,6 +450,7 @@ def config() -> dict:
     got["enabled"] = bool(got.get("enabled"))
     got["allow_connect"] = bool(got.get("allow_connect"))
     got["record_sessions"] = bool(got.get("record_sessions"))
+    got["cli_enabled"] = bool(got.get("cli_enabled"))
     got["guacd_host"] = str(got.get("guacd_host") or "127.0.0.1").strip()
     if got.get("require_reason") not in REASON_MODES:
         got["require_reason"] = "prod"
@@ -1419,7 +1426,8 @@ SSH_TIMEOUT = 20
 _USER_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
-def ssh_shell(target: dict, rows: int = 24, cols: int = 100, who: str = ""):
+def ssh_shell(target: dict, rows: int = 24, cols: int = 100, who: str = "",
+              command: str = ""):
     """A pty running `ssh` into an SSH target, authenticated by the target's own
     brokered credential — a key or a password the person never sees.
 
@@ -1449,7 +1457,7 @@ def ssh_shell(target: dict, rows: int = 24, cols: int = 100, who: str = ""):
         opts, penv = _ssh_auth(target, work, who)
         penv["TERM"] = "xterm-256color"
         argv = ([env.SSH, "-tt"] + opts + ["-p", str(port)]
-                + [f"{user}@{addr}" if user else addr])
+                + remote_argv(f"{user}@{addr}" if user else addr, command))
         term = kmanage._Pty(argv, rows, cols, raw_master=False, env=penv)
     except Exception:
         drop_session_dir(work)
@@ -1462,6 +1470,45 @@ def ssh_shell(target: dict, rows: int = 24, cols: int = 100, who: str = ""):
                     os.path.join(work, "known_hosts"))
     term.strict = "StrictHostKeyChecking=yes" in opts
     return term
+
+
+COMMAND_MAX = 4096
+
+
+def clean_command(command: str) -> str:
+    """A one-off remote command (`emsh ssh host -- uptime`), or Refused.
+
+    The far side's shell reads it, which is the point -- it is the same thing
+    as typing it at the prompt this person could open anyway. What is refused
+    is what no shell line holds: a NUL, which ssh would cut the command at
+    while the audit line went on to the end."""
+    command = (command or "").strip()
+    if "\x00" in command:
+        raise Refused("a command cannot contain a NUL byte")
+    if len(command) > COMMAND_MAX:
+        raise Refused(f"a command is limited to {COMMAND_MAX} characters")
+    return command
+
+
+def remote_argv(dest: str, command: str = "") -> list:
+    """The destination, and the remote command when there is one.
+
+    `--` FIRST, because OpenSSH goes on reading OPTIONS after the destination:
+    `ssh host -oProxyCommand=…` is an option, not a command. A command that
+    began with a dash would otherwise be a local option to ssh -- a
+    ProxyCommand is code run HERE, on the portal, beside every credential it
+    brokers. After `--` nothing is an option, the destination included.
+    Without a command the argv is exactly what it always was.
+
+    A command's output is somebody's data -- piped into a file, a `grep`, a
+    script -- so ssh's own INFO lines stay out of it (`LogLevel=ERROR`): over
+    the pty they arrive in the same stream as the command's output, and
+    "Warning: Permanently added …" and "Connection to … closed." were the
+    first and last lines of every `emsh ssh target -- cmd`. A refused key, a
+    changed host key and a failed sign-in are errors, and still shown."""
+    if not command:
+        return [dest]
+    return ["-o", "LogLevel=ERROR", "--", dest, clean_command(command)]
 
 
 def _ssh_auth(target: dict, work: str, who: str = "") -> tuple[list, dict]:
@@ -2226,21 +2273,24 @@ def ssh_meta(tid: str) -> dict | None:
     return None
 
 
-def open_ssh(tid: str, rows: int = 24, cols: int = 100, who: str = ""):
+def open_ssh(tid: str, rows: int = 24, cols: int = 100, who: str = "",
+             command: str = ""):
     """A pty on an SSH target, native or from the Ansible inventory. An inventory
     host reuses ansible.host_shell so it authenticates with the group's key,
     exactly as the Ansible page did — one code path for the credential, two
     front doors to it."""
+    command = clean_command(command)
     row = _target_raw(tid)
     if row:
-        return ssh_shell(row, rows, cols, who)
+        return ssh_shell(row, rows, cols, who, command)
     inv = inventory_of(tid)
     if inv:
-        return inventory_shell(tid, inv, rows, cols)
+        return inventory_shell(tid, inv, rows, cols, command)
     raise Refused("that SSH target is gone")
 
 
-def inventory_shell(tid: str, inv: dict, rows: int = 24, cols: int = 100):
+def inventory_shell(tid: str, inv: dict, rows: int = 24, cols: int = 100,
+                    command: str = ""):
     """An inventory host's terminal, under the SAME pin as a native target's.
 
     Both the Privileged Access catalogue and the Ansible page open these, so
@@ -2252,7 +2302,8 @@ def inventory_shell(tid: str, inv: dict, rows: int = 24, cols: int = 100):
     addr, port = t.get("address", ""), t.get("port") or 22
     lines, strict = _inventory_pin(tid, inv)
     term = ansible.host_shell(inv["group"], inv["host"], rows, cols,
-                              known_lines=lines, strict=strict)
+                              known_lines=lines, strict=strict,
+                              command=command)
     if ansible.checks_host_keys(inv["group"]):
         term.hostkey = (tid, addr, port,
                         os.path.join(term.workdir, "known_hosts"))

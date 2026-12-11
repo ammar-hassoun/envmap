@@ -1393,7 +1393,7 @@ def write_private(path: str, text: str) -> None:
 
 
 def host_shell_argv(g: dict, host: str, keyfile: str, known: str,
-                    strict: bool = False) -> list:
+                    strict: bool = False, command: str = "") -> list:
     """The ssh command for an interactive session, or raise Refused.
 
     Built as a list, never a string: the host name and user come from the
@@ -1427,7 +1427,14 @@ def host_shell_argv(g: dict, host: str, keyfile: str, known: str,
             "-o", f"UserKnownHostsFile={known}",
             "-o", "GlobalKnownHostsFile=/dev/null",
             "-o", "HashKnownHosts=no",
-            "-p", str(target["port"] or 22), f"{user}@{addr}"]
+            "-p", str(target["port"] or 22)] + _remote(f"{user}@{addr}", command)
+
+
+def _remote(dest: str, command: str) -> list:
+    """The destination and an optional one-off command, `--` first -- see
+    pam.remote_argv, which this defers to so the rule is written once."""
+    from . import pam                                         # noqa: PLC0415
+    return pam.remote_argv(dest, command)
 
 
 def _term_scratch() -> str:
@@ -1468,7 +1475,7 @@ def drop_session_dir(path: str) -> None:
 
 
 def host_shell(g: dict, host: str, rows: int = 24, cols: int = 100,
-               known_lines: str = "", strict: bool = False):
+               known_lines: str = "", strict: bool = False, command: str = ""):
     """A pty running ssh into one host of a group. Same _Pty the pod shell uses,
     but raw_master=False — see kmanage._Pty for why ssh needs the slave cooked.
 
@@ -1497,7 +1504,8 @@ def host_shell(g: dict, host: str, rows: int = 24, cols: int = 100,
         # The host's PINNED key, when Privileged Access holds one -- see
         # pam.inventory_shell. Written before ssh starts, 0600 like the key.
         write_private(known, known_lines or "")
-        argv = host_shell_argv(g, host, keyfile, known, strict=strict)
+        argv = host_shell_argv(g, host, keyfile, known, strict=strict,
+                               command=command)
         term = kmanage._Pty(argv, rows, cols, raw_master=False)
     except Exception:
         drop_session_dir(work)

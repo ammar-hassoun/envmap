@@ -1,0 +1,126 @@
+{% extends "base.html" %}
+{% block crumbs %}<a href="/pam">Privileged Access</a> <span class="sep">/</span>
+  <a href="/pam/cli">Command line</a> <span class="sep">/</span> <b>Sign in emsh</b>{% endblock %}
+{% block content %}
+{#- The browser half of an emsh sign-in (app/cli.py). Four shapes:
+      browser         emsh is listening on this machine's loopback; say yes
+      device          type the code a terminal elsewhere is showing
+      device_confirm  the code matched a terminal; say yes to THAT terminal
+      sent / device_done / error
+    Every yes is a button, never the page loading: a link somebody else sent
+    must not be able to sign their terminal in as you. -#}
+<style>
+  .cli-auth{max-width:620px;}
+  .cli-auth .who{display:grid;grid-template-columns:120px 1fr;gap:6px 14px;
+    margin:12px 0 16px;font-size:13px;}
+  .cli-auth .who dt{color:var(--muted);}
+  .cli-auth .who dd{margin:0;overflow-wrap:anywhere;}
+  .cli-auth .code-in{font:600 22px/1.2 var(--mono,ui-monospace,monospace);
+    letter-spacing:.18em;text-transform:uppercase;width:12ch;text-align:center;
+    padding:8px 10px;}
+  .cli-auth .warn-note{border-left:3px solid var(--warn-ink,#b7791f);
+    padding:6px 12px;margin:0 0 16px;font-size:12.5px;}
+  .cli-auth .acts{display:flex;gap:10px;flex-wrap:wrap;}
+</style>
+<div class="page-head"><div>
+  <h1>Sign in to the command line</h1>
+  <p class="sub">emsh is EnvMap's command-line client for Privileged Access.</p>
+</div></div>
+
+<div class="cli-auth">
+{% if err %}<div class="flash err">⚠ {{ err }}</div>{% endif %}
+
+{% if mode == "browser" %}
+<form method="post" action="/cli/authorize" class="card"><div class="card-b">
+  <input type="hidden" name="port" value="{{ a.port }}">
+  <input type="hidden" name="challenge" value="{{ a.challenge }}">
+  <input type="hidden" name="state" value="{{ a.state }}">
+  <input type="hidden" name="host" value="{{ a.host }}">
+  <input type="hidden" name="client" value="{{ a.client }}">
+  <input type="hidden" name="os" value="{{ a.os }}">
+  <p style="margin:0;">Sign <b>{{ me.email }}</b> in to emsh on this
+    computer?</p>
+  <dl class="who">
+    <dt>computer</dt><dd>{{ a.host or "not named" }}{% if a.os %} · {{ a.os }}{% endif %}</dd>
+    <dt>client</dt><dd>{{ a.client or "emsh" }}</dd>
+    <dt>lasts</dt><dd>{{ hours|round(1)|replace('.0','') }} hours, or until you sign it out</dd>
+    <dt>may</dt><dd>list your targets, open recorded sessions on them, read
+      their recordings and file or decide access requests — what your roles
+      already allow, and nothing outside Privileged Access</dd>
+  </dl>
+  <p class="warn-note">Only approve this if you ran <code>emsh login</code>
+    yourself just now, on this computer.</p>
+  <div class="acts">
+    <button type="submit" name="action" value="approve">Sign in emsh</button>
+    <button type="submit" name="action" value="refuse" class="btn btn-ghost">Cancel</button>
+  </div>
+</div></form>
+
+{% elif mode == "sent" %}
+<div class="card"><div class="card-b">
+  {% if approved %}
+  <p style="margin:0 0 8px;"><b>Signed in.</b> Going back to your terminal…</p>
+  <p class="sub" style="margin:0 0 12px;">If nothing happens, press the
+    button. This page can be closed afterwards.</p>
+  {% else %}
+  <p style="margin:0 0 12px;">Cancelled. Telling your terminal…</p>
+  {% endif %}
+  <a class="btn" id="cli-back" href="{{ back }}">Return to emsh</a>
+</div></div>
+<script nonce="{{ csp_nonce() }}">
+  // A navigation, not a redirect: the policy's form-action 'self' refuses a
+  // form's redirect to the loopback, and does not govern this.
+  setTimeout(function () {
+    var a = document.getElementById('cli-back');
+    if (a) location.replace(a.getAttribute('href'));
+  }, 400);
+</script>
+
+{% elif mode == "device" %}
+<form method="post" action="/cli/device" class="card"><div class="card-b">
+  <p style="margin:0 0 10px;">Type the code your terminal is showing.</p>
+  <p><input class="code-in" name="code" value="{{ code or '' }}" required
+       autocomplete="off" autocapitalize="characters" spellcheck="false"
+       maxlength="12" placeholder="XXXX-XXXX" autofocus aria-label="code"></p>
+  <p class="sub" style="margin:0 0 12px;">It came from <code>emsh login
+    --code</code>. Never type a code somebody sent you: whoever is showing it
+    gets your sign-in.</p>
+  <div class="acts"><button type="submit">Continue</button></div>
+</div></form>
+
+{% elif mode == "device_confirm" %}
+<form method="post" action="/cli/device/decide" class="card"><div class="card-b">
+  <input type="hidden" name="code" value="{{ code }}">
+  <p style="margin:0;">Sign <b>{{ me.email }}</b> in to emsh on this
+    terminal?</p>
+  <dl class="who">
+    <dt>code</dt><dd><code>{{ row.user_code }}</code></dd>
+    <dt>computer</dt><dd>{{ row.host or "not named" }}{% if row.os %} · {{ row.os }}{% endif %}</dd>
+    <dt>asked from</dt><dd>{{ row.ip or "unknown address" }}</dd>
+    <dt>client</dt><dd>{{ row.client or "emsh" }}</dd>
+    <dt>lasts</dt><dd>{{ hours|round(1)|replace('.0','') }} hours, or until you sign it out</dd>
+  </dl>
+  <p class="warn-note">Approve only a terminal you are sitting at, or one
+    you are signed in to yourself.</p>
+  <div class="acts">
+    <button type="submit" name="action" value="approve">Sign in emsh</button>
+    <button type="submit" name="action" value="refuse" class="btn btn-ghost">Refuse</button>
+  </div>
+</div></form>
+
+{% elif mode == "device_done" %}
+<div class="card"><div class="card-b">
+  {% if approved %}
+  <p style="margin:0;"><b>Signed in.</b> Your terminal carries on by itself;
+    this page can be closed.</p>
+  {% else %}
+  <p style="margin:0;">Refused. The terminal is told, and nothing was
+    signed in.</p>
+  {% endif %}
+</div></div>
+{% endif %}
+
+<p class="sub" style="margin-top:16px;"><a href="/pam/cli">Installing emsh,
+  and the terminals you are signed in on →</a></p>
+</div>
+{% endblock %}

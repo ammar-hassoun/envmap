@@ -122,6 +122,24 @@ RUN curl -fsSL -o alpine.iso "https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRA
  && echo "${ALPINE_ISO} ${ALPINE_ISO_SHA256}" > /out/rx/SOURCE \
  && rm -rf /work
 
+# ── emsh: the command line, built for every platform it is offered on ──
+# Each portal serves the client of its own release (/cli/install.sh,
+# /cli/download/…), so an installation with no way out to the internet can
+# still give its people the command line, and a client is never newer or older
+# than the API it talks to. Pure Go, no cgo: built once on the building
+# machine for all six platforms. Its tests run here, so no image carries a
+# client whose tests failed. The archives are reproducible (cli/tools/dist),
+# so their checksums can be compared with any other copy.
+FROM --platform=$BUILDPLATFORM golang:1.26.11-bookworm AS emsh
+ARG VERSION=0.0.0-dev
+WORKDIR /src
+COPY cli/go.mod cli/go.sum /src/
+RUN go mod download && go mod verify
+COPY cli/ /src/
+COPY LICENSE /src/LICENSE
+RUN CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -count=1 ./... \
+ && go run ./tools/dist -version "${VERSION}" -out /out/dist -license /src/LICENSE
+
 # ── python dependencies ────────────────────────────────────────
 FROM python:3.13-slim AS deps
 ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
@@ -170,6 +188,9 @@ COPY --from=deps /venv /venv
 COPY --from=envmove /out/envmove /opt/envmove/envmove
 COPY --from=envmove-rx /out/rx/ /opt/envmove/rx/
 COPY envmove/receiver-licenses.txt /usr/local/share/licenses/envmove-receiver.txt
+# emsh: the archives the portal hands out, and the install scripts it fills in
+# with its own address (app/main.py, "emsh: installing it").
+COPY --from=emsh /out/dist/ /opt/emsh/dist/
 
 WORKDIR /app
 COPY app/ /app/app/
@@ -181,6 +202,7 @@ COPY templates/ /app/templates/
 # not before, and a COPY of a directory git does not track fails only in CI.
 COPY static/ /app/static/
 COPY VERSION /app/VERSION
+COPY cli/install/ /app/cli/install/
 
 # Compile to bytecode and drop the sources. Anyone with the image can still
 # decompile it — this makes the code not-editable-in-place, not secret.

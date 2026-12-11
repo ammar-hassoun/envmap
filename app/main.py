@@ -47,6 +47,7 @@ from . import boundary_import
 from . import pam_agents
 from . import oidc
 from . import sshca
+from . import cli
 from . import vmmove
 from . import bmcops
 from . import hygiene
@@ -172,7 +173,11 @@ OPEN_PATHS = ("/login", "/bootstrap", "/mfa", "/logout", "/favicon.ico",
               # reset by somebody who cannot sign in — neither can sit behind
               # the sign-in they exist to make possible
               "/invite", "/reset", "/forgot",
-              "/healthz", "/static", "/icons", "/auth/microsoft", "/auth/oidc")
+              "/healthz", "/static", "/icons", "/auth/microsoft", "/auth/oidc",
+              # emsh's installer and its downloads: the client is open source
+              # and the same for everybody, and the machine installing it has
+              # nothing to sign in with yet
+              "/cli/install", "/cli/download")
 # reachable even when an ended trial has locked everything else
 # "/me", not "/profile": the account page has always been at /me, so a locked
 # install was also refusing people their own password and MFA settings
@@ -248,6 +253,10 @@ async def require_login(request: Request, call_next):
     # them for every other path.
     if path == "/mcp" or path.startswith("/mcp/"):
         return await _mcp_door(request, call_next)
+    # emsh, the command line (app/cli.py): the same kind of machine door, its
+    # own kind of token, and nothing but Privileged Access behind it.
+    if path.startswith("/api/cli/"):
+        return await _cli_door(request, call_next)
     if path.startswith(OPEN_PATHS):
         return await call_next(request)
     if not auth.any_users():
@@ -332,6 +341,13 @@ async def require_login(request: Request, call_next):
             # somebody else's Prometheus for every thirty-five seconds.
             warmer.note_view("page", area)
             return await call_next(request)
+    if path.startswith("/cli/") and request.url.query:
+        # emsh's sign-in pages carry everything in the query (the port its
+        # listener waits on, the PKCE challenge, the state). The sign-in
+        # page must hand all of it back, or the person signs in and lands on
+        # a page that no longer knows which terminal asked.
+        return RedirectResponse("/login?next=" + urllib.parse.quote(
+            f"{path}?{request.url.query}", safe="/"), 303)
     return RedirectResponse(f"/login?next={path}", 303)
 
 
@@ -5615,11 +5631,38 @@ def _ws_pam(ws: WebSocket):
     the http middleware, which a websocket never passes through -- so with the
     feature off, /pam redirected and /pam/ssh.ws still opened shells. The
     handlers say so in words; this is the backstop for any socket that forgets.
+
+    A socket that presents a bearer token is emsh, and is answered by the
+    token ALONE: a cookie beside it is never consulted, so a token that has
+    been revoked cannot be rescued by a browser session on the same machine.
+    `ws.state.cli` carries the token for the handler's audit line and its
+    control frames.
     """
     if not pam.enabled():
         return None
+    ws.state.cli = None
+    head = ws.headers.get("authorization") or ""
+    if head[:7].lower() == "bearer ":
+        got = cli.resolve(head[7:]) if cli.enabled() else {}
+        if not got:
+            return None
+        u = got["user"]
+        with rbac.narrowed(cli.AREAS):
+            if not rbac.may_area(u, "pam_connect"):
+                return None
+        cli.touch(got["token"]["id"], _client_ip(ws))
+        ws.state.cli = got["token"]
+        return u
     u = current_user(ws)
     return u if u and rbac.may_area(u, "pam_connect") else None
+
+
+def _cli_from(tok: dict | None) -> str:
+    """The audit's few words for a session opened from a terminal."""
+    if not tok:
+        return ""
+    return (f" — from the command line ({tok.get('client') or 'emsh'}"
+            + (f" on {tok['host']}" if tok.get("host") else "") + ")")
 
 
 def _may_target(user, tid: str) -> bool:
@@ -6712,12 +6755,26 @@ async def pam_ssh_socket(ws: WebSocket, tid: str = "", rows: int = 24,
     if not pam.enabled():
         await refuse("privileged access is switched off on this portal"); return
     if not me:
-        await refuse("you do not have Privileged Access: connect"); return
+        await refuse("you do not have Privileged Access: connect"
+                     if ws.headers.get("authorization") is None else
+                     "your command-line sign-in has ended, or it does not hold "
+                     "Privileged Access: connect — run emsh login"); return
     if not pam.config()["allow_connect"]:
         await refuse("live connections are switched off for this installation")
         return
     if not meta:
         await refuse("that SSH target is gone"); return
+    tok = getattr(ws.state, "cli", None)
+    # A ONE-OFF COMMAND is the command line's (`emsh ssh web-01 -- uptime`).
+    # The browser's terminal never sends one, and one arriving on a cookie is
+    # refused rather than run: nothing a browser draws asks for it.
+    command = ws.query_params.get("cmd", "")
+    if command and not tok:
+        await refuse("a one-off command is run from emsh"); return
+    try:
+        command = pam.clean_command(command)
+    except pam.Refused as e:
+        await refuse(str(e)); return
     if not _may_target(me, tid):
         await refuse("your roles do not include this target"); return
     if meta["is_prod"] and ws.query_params.get("confirm", "") != meta["name"]:
@@ -6744,11 +6801,16 @@ async def pam_ssh_socket(ws: WebSocket, tid: str = "", rows: int = 24,
                      "the concurrent-session limit for this installation"); return
     try:
         term = await run_in_threadpool(pam.open_ssh, tid, rows, cols,
-                                       me.get("email", ""))
+                                       me.get("email", ""), command)
     except pam.Refused as e:
         await refuse(str(e)); return
     auth.audit(me, "pam_ssh", where, _pam_opened_detail(just)
-               + (f" — under approved request {grant['id']}" if grant else ""), ip)
+               + (f" — under approved request {grant['id']}" if grant else "")
+               + _cli_from(tok), ip)
+    if command:
+        # Typed by nobody, so the keystroke audit below never sees it: the
+        # command is the session's one line, recorded as such.
+        auth.audit(me, "pam_ssh", where, f"ran: {command[:400]}", ip)
     typed = kmanage.pty_audit_line()
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     used: set = set()
@@ -6765,6 +6827,8 @@ async def pam_ssh_socket(ws: WebSocket, tid: str = "", rows: int = 24,
     sid = rec.id if rec else pam.new_session_id()
     if rec and grant:
         pam_access.mark_session(sid, grant["id"])
+    if rec and command:
+        rec.commands_typed([command])
     pam.register_active(sid, {"who": me.get("email", ""),
                               "target": meta["name"], "target_id": tid,
                               "address": meta["address"],
@@ -6777,6 +6841,18 @@ async def pam_ssh_socket(ws: WebSocket, tid: str = "", rows: int = 24,
                               "cast": (rec.cast.path if rec and rec.cast
                                        else "")},
                         lambda: term.close())
+
+    async def control(**frame) -> None:
+        """A message for emsh, never for a browser: a BINARY frame, which the
+        terminal's text stream cannot be mistaken for. Only a socket that came
+        in on a command-line token gets one."""
+        if tok:
+            with contextlib.suppress(Exception):
+                await ws.send_bytes(json.dumps(frame).encode())
+
+    await control(t="hello", sid=sid, recorded=rec is not None,
+                  target=meta["name"], address=meta["address"])
+    host_ended = [False]
 
     def record(lines):
         for line in lines:
@@ -6793,8 +6869,13 @@ async def pam_ssh_socket(ws: WebSocket, tid: str = "", rows: int = 24,
             try:
                 data = await run_in_threadpool(term.read, 0.2)
             except EOFError:
+                host_ended[0] = True
                 return
             if data:
+                if command:
+                    # Nobody types into a one-off command, so the idle limit
+                    # counts what it prints: one still printing is working.
+                    last_input[0] = time.time()
                 text = decoder.decode(data)
                 watch.saw(text)
                 typed.saw_output(text)
@@ -6881,9 +6962,20 @@ async def pam_ssh_socket(ws: WebSocket, tid: str = "", rows: int = 24,
             with contextlib.suppress(Exception):
                 await watch.finish(ws)
             code = term.proc.poll()
+            if code is None and host_ended[0]:
+                # The far side closed the terminal and ssh is on its way out:
+                # wait for the exit status a one-off command is FOR, rather
+                # than reading "still running" a moment before it is reaped.
+                with contextlib.suppress(Exception):
+                    code = await run_in_threadpool(term.proc.wait, 3)
             await run_in_threadpool(term.close)
             pam.drop_session_dir(getattr(term, "workdir", ""))
-        failed = not used and code not in (0, None)
+        # A one-off command that exits non-zero is a command that failed, not
+        # a session that did: only ssh's own 255 says the session never was.
+        failed = (code == 255 if command
+                  else not used and code not in (0, None))
+        await control(t="exit", code=code if code is not None else -1,
+                      failed=failed)
         record(typed.close())
         if rec:
             await run_in_threadpool(rec.finish, "failed" if failed else "closed")
@@ -8007,6 +8099,804 @@ def pam_watch_session(request: Request, sid: str, frm: int = 0):
         return JSONResponse({"ok": False, "error": str(e)[:160]}, 500)
 
 
+# ── emsh: Privileged Access from a terminal (app/cli.py) ───────
+# The command line's own door, /api/cli/v1, answered in JSON. A thin layer:
+# each route asks the SAME functions the pages and the sockets ask -- the
+# target scope, the approval gate, the file-transfer door, the recording
+# scope -- so a terminal can never be a way round something the browser
+# enforces. Where a page's handler already returns JSON or a file, the route
+# here CALLS it rather than repeating it, so the two cannot drift.
+CLI_OPEN = frozenset({"/api/cli/v1/info", "/api/cli/v1/login",
+                      "/api/cli/v1/login/mfa", "/api/cli/v1/browser/token",
+                      "/api/cli/v1/device", "/api/cli/v1/device/token"})
+CLI_OFF = ("command-line access is switched off on this portal — an "
+           "administrator turns it on in Settings → Privileged Access")
+CLI_ENDED = "your sign-in has ended — run emsh login again"
+
+
+def _cli_json(payload, status: int = 200) -> JSONResponse:
+    return JSONResponse(payload, status_code=status)
+
+
+async def _cli_door(request: Request, call_next):
+    """Authenticate a command-line request, or refuse it in words emsh prints.
+
+    A BEARER TOKEN OR NOTHING. A cookie is never read on this path, so no page
+    anywhere can make a browser call it on somebody's behalf, and a token's
+    narrowing is the only scope in force."""
+    path = request.url.path
+    if not pam.enabled():
+        return _cli_json({"error": "Privileged Access is switched off on "
+                                   "this portal"}, 404)
+    if path in CLI_OPEN:
+        if path != "/api/cli/v1/info" and not cli.enabled():
+            return _cli_json({"error": CLI_OFF}, 403)
+        return await call_next(request)
+    head = request.headers.get("authorization") or ""
+    if head[:7].lower() != "bearer ":
+        return _cli_json({"error": "sign in first: emsh login",
+                          "relogin": True}, 401)
+    if not cli.enabled():
+        return _cli_json({"error": CLI_OFF}, 403)
+    got = cli.resolve(head[7:])
+    if not got:
+        auth.audit(None, "cli_denied", "token",
+                   "unknown, ended or expired command-line sign-in",
+                   _client_ip(request))
+        return _cli_json({"error": CLI_ENDED, "relogin": True}, 401)
+    request.state.user = got["user"]
+    request.state.cli_token = got["token"]
+    cli.touch(got["token"]["id"], _client_ip(request))
+    with rbac.narrowed(cli.AREAS):
+        return await call_next(request)
+
+
+async def _cli_body(request: Request) -> dict:
+    try:
+        got = await request.json()
+    except Exception:                                         # noqa: BLE001
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def _cli_base(request: Request) -> str:
+    """The portal's address as a person reaches it: the configured public
+    address when there is one, else the one this request came in on."""
+    return mailer.public_base() or str(request.base_url).rstrip("/")
+
+
+def _cli_signed_in(u: dict, secret: str, tok: dict, request: Request) -> dict:
+    """What every successful sign-in answers. The secret appears here and
+    nowhere else, ever."""
+    auth.update_user(u["id"], last_login=time.strftime("%Y-%m-%d %H:%M:%S"))
+    return {"token": secret, "expires": tok["expires"],
+            "user": {"email": u.get("email", ""), "name": u.get("name", "")},
+            "portal": {"base": _cli_base(request), "version": env.VERSION}}
+
+
+def _cli_who(body: dict) -> tuple[str, str, str]:
+    return (str(body.get("client") or "emsh"), str(body.get("host") or ""),
+            str(body.get("os") or ""))
+
+
+@app.get("/api/cli/v1/info")
+def cli_info(request: Request):
+    """What emsh needs to know before it signs in: the version, and which
+    ways of signing in this portal offers."""
+    cfg = sso.config()
+    return _cli_json({
+        "api": 1, "name": store.brand().get("name", ""),
+        "version": env.VERSION, "pam": True, "cli": cli.enabled(),
+        "base": _cli_base(request),
+        "session_hours": env.SESSION_HOURS,
+        "methods": {
+            "password": True, "browser": True, "device": True,
+            "microsoft": ([sso.label(t) for t in sso.usable(cfg)]
+                          if cfg["enabled"] else []),
+            "oidc": oidc.label() if oidc.ready() else ""}})
+
+
+@app.post("/api/cli/v1/login")
+async def cli_login(request: Request):
+    """The password step. The same three throttle keys as the sign-in page,
+    checked before the password, and the same wording either way, so this
+    is not a second, faster door for guessing."""
+    body = await _cli_body(request)
+    email = str(body.get("email") or "").strip().lower()
+    pw = str(body.get("password") or "")
+    ip = _client_ip(request)
+    keys = (("login", f"{email}|{ip}"), ("login_account", email),
+            ("login_ip", ip))
+    if (left := throttle.wait(*keys)):
+        auth.audit({"email": email or "?"}, "login_throttled", email,
+                   f"too many failed sign-ins · {throttle.words(left)} left "
+                   "· command line", ip=ip)
+        return _cli_json({"error": "too many failed sign-ins — try again in "
+                                   + throttle.words(left)}, 429)
+    u = auth.by_email(email)
+    if not u or u.get("disabled") or not auth.verify_password(u["password"], pw):
+        throttle.fail(*keys)
+        auth.audit({"email": email or "?"}, "login_failed", email,
+                   "command line", ip=ip)
+        return _cli_json({"error": "invalid email or password"}, 401)
+    throttle.clear(keys[0])
+    if not u.get("mfa_enrolled"):
+        # Enrolment shows a QR code, which a terminal cannot. The password was
+        # right, so saying why is no help to anybody guessing.
+        return _cli_json({"error": "this account has not set up its "
+                                   "authenticator yet — sign in once in the "
+                                   "browser to set it up, then run emsh "
+                                   "login again"}, 403)
+    if (why := cli.may_use(u)):
+        return _cli_json({"error": why}, 403)
+    client, host, os_ = _cli_who(body)
+    ticket = cli.begin_ticket(u["id"], client, host, os_, ip)
+    return _cli_json({"next": "mfa", "ticket": ticket,
+                      "expires_in": cli.TICKET_SECONDS})
+
+
+@app.post("/api/cli/v1/login/mfa")
+async def cli_login_mfa(request: Request):
+    """The code step, under the password step's ticket."""
+    body = await _cli_body(request)
+    ticket = str(body.get("ticket") or "")
+    ip = _client_ip(request)
+    t = cli.ticket_of(ticket)
+    u = auth.by_id(t["uid"]) if t else None
+    if not t or not u or u.get("disabled"):
+        return _cli_json({"error": "that sign-in took too long — run emsh "
+                                   "login again", "relogin": True}, 401)
+    keys = (("mfa", u["id"]), ("mfa_ip", ip))
+    if (left := throttle.wait(*keys)):
+        cli.drop_ticket(ticket)
+        auth.audit(u, "mfa_throttled",
+                   detail=f"too many wrong codes · {throttle.words(left)} left "
+                          "· command line", ip=ip)
+        return _cli_json({"error": "too many wrong codes — sign in again in "
+                                   + throttle.words(left), "relogin": True}, 429)
+    if not auth.verify_totp_once(u["id"], u.get("totp_secret", ""),
+                                 str(body.get("code") or "")):
+        throttle.fail(*keys)
+        auth.audit(u, "mfa_failed", detail="command line", ip=ip)
+        return _cli_json({"error": "incorrect code"}, 401)
+    throttle.clear(keys[0])
+    cli.drop_ticket(ticket)
+    secret, tok = cli.mint(u["id"], "password", t["client"], t["host"], t["os"], ip)
+    auth.audit(u, "login", "emsh",
+               f"command line{(' on ' + tok['host']) if tok['host'] else ''} "
+               f"· password and authenticator code · {tok['id']}", ip)
+    return _cli_json(_cli_signed_in(u, secret, tok, request))
+
+
+@app.post("/api/cli/v1/browser/token")
+async def cli_browser_token(request: Request):
+    """Trade the browser's one-time code, with the verifier behind its
+    challenge, for a sign-in."""
+    body = await _cli_body(request)
+    ip = _client_ip(request)
+    if (left := throttle.wait(("cli_code_ip", ip))):
+        return _cli_json({"error": "too many attempts — try again in "
+                                   + throttle.words(left)}, 429)
+    row = cli.trade_browser_code(str(body.get("code") or ""),
+                                 str(body.get("verifier") or ""))
+    if not row:
+        throttle.fail(("cli_code_ip", ip))
+        return _cli_json({"error": "that sign-in code is not valid any more — "
+                                   "run emsh login again", "relogin": True}, 401)
+    u = auth.by_id(row["uid"])
+    if (why := cli.may_use(u)):
+        return _cli_json({"error": why}, 403)
+    secret, tok = cli.mint(u["id"], "browser", row["client"], row["host"],
+                           row["os"], ip)
+    auth.audit(u, "login", "emsh",
+               f"command line{(' on ' + tok['host']) if tok['host'] else ''} "
+               f"· approved in the browser · {tok['id']}", ip)
+    return _cli_json(_cli_signed_in(u, secret, tok, request))
+
+
+@app.post("/api/cli/v1/device")
+async def cli_device_start(request: Request):
+    """A terminal with no browser asks for a code to show its person."""
+    body = await _cli_body(request)
+    ip = _client_ip(request)
+    if (left := throttle.wait(("cli_device_new", ip))):
+        return _cli_json({"error": "too many sign-ins started — try again in "
+                                   + throttle.words(left)}, 429)
+    # Counted on every start, not only failures: each one is a row somebody
+    # else has to approve, and a script asking for thousands is the only
+    # caller that needs more than a few.
+    throttle.fail(("cli_device_new", ip))
+    client, host, os_ = _cli_who(body)
+    device, code = cli.device_begin(client, host, os_, ip)
+    return _cli_json({"device_code": device, "user_code": code,
+                      "verify_url": f"{_cli_base(request)}/cli/device",
+                      "interval": cli.DEVICE_INTERVAL,
+                      "expires_in": cli.DEVICE_SECONDS})
+
+
+@app.post("/api/cli/v1/device/token")
+async def cli_device_token(request: Request):
+    body = await _cli_body(request)
+    ip = _client_ip(request)
+    state, row = cli.device_poll(str(body.get("device_code") or ""))
+    if state == "pending":
+        return _cli_json({"state": "pending"}, 428)
+    if state == "slow":
+        return _cli_json({"state": "slow"}, 429)
+    if state == "denied":
+        return _cli_json({"state": "denied",
+                          "error": "the sign-in was refused in the browser"}, 403)
+    if state == "expired":
+        return _cli_json({"state": "expired",
+                          "error": "the code expired before anybody approved "
+                                   "it — run emsh login again"}, 410)
+    u = auth.by_id(row["uid"])
+    if (why := cli.may_use(u)):
+        return _cli_json({"error": why}, 403)
+    secret, tok = cli.mint(u["id"], "code", row["client"], row["host"],
+                           row["os"], ip)
+    auth.audit(u, "login", "emsh",
+               f"command line{(' on ' + tok['host']) if tok['host'] else ''} "
+               f"· code approved in the browser · {tok['id']}", ip)
+    return _cli_json(_cli_signed_in(u, secret, tok, request))
+
+
+@app.get("/api/cli/v1/whoami")
+def cli_whoami(request: Request):
+    me = request.state.user
+    tok = request.state.cli_token
+    cfg = pam.config()
+    return _cli_json({
+        "email": me.get("email", ""), "name": me.get("name", ""),
+        "role": me.get("role", ""),
+        # read INSIDE the token's narrowing, so this is what the token may do,
+        # not what the account may do in a browser
+        "areas": sorted(rbac.areas_of(me)),
+        "may_connect": rbac.may_area(me, "pam_connect"),
+        "may_approve": rbac.may_area(me, "pam_approve"),
+        "sign_in": {k: tok.get(k) for k in ("id", "via", "client", "host",
+                                            "created", "expires")},
+        "portal": {"base": _cli_base(request), "version": env.VERSION,
+                   "name": store.brand().get("name", "")},
+        "rules": {"connect": cfg["allow_connect"],
+                  "record_sessions": cfg["record_sessions"],
+                  "require_reason": cfg["require_reason"],
+                  "require_approval": cfg["require_approval"],
+                  "idle_timeout": cfg["idle_timeout"],
+                  "max_duration": cfg["max_duration"],
+                  "max_concurrent": cfg["max_concurrent"],
+                  "session_times": [label for _m, label in pam.SESSION_TIMES]}})
+
+
+@app.post("/api/cli/v1/logout")
+def cli_logout(request: Request):
+    me = request.state.user
+    tok = request.state.cli_token
+    cli.revoke(tok["id"], me["id"])
+    auth.audit(me, "logout", "emsh", f"command line · {tok['id']}",
+               _client_ip(request))
+    return _cli_json({"ok": True})
+
+
+_CLI_TARGET_KEYS = ("id", "name", "protocol", "proto_label", "address", "port",
+                    "username", "hostname", "label", "env", "env_label",
+                    "is_prod", "source", "project_name", "region_name")
+
+
+def _cli_target(me: dict, t: dict) -> dict:
+    """One target as emsh shows it: where it is, and what opening it will
+    ask for -- so the terminal can ask the person BEFORE dialling rather than
+    after a refusal."""
+    out = {k: t.get(k, "") for k in _CLI_TARGET_KEYS}
+    out["is_prod"] = bool(t.get("is_prod"))
+    out["live"] = bool(t.get("is_live"))
+    out["may_connect"] = (rbac.may_area(me, "pam_connect")
+                          and _may_target(me, t["id"]))
+    out["needs_name"] = bool(t.get("is_prod"))
+    out["needs_reason"] = pam.reason_required(t.get("is_prod"))
+    out["needs_approval"] = pam_access.required(t.get("is_prod"))
+    grant = (pam_access.grant_for(me.get("email", ""), t["id"])
+             if out["needs_approval"] else None)
+    out["grant"] = ({"id": grant["id"], "seconds_left": grant["seconds_left"]}
+                    if grant else None)
+    return out
+
+
+def _cli_visible_targets(me: dict, protocol: str = "", env_: str = "") -> list:
+    return [t for t in pam.targets(protocol=protocol, env=env_)
+            if rbac.may_target(me, t["id"], "pam")]
+
+
+@app.get("/api/cli/v1/targets")
+def cli_targets(request: Request, q: str = "", protocol: str = "", env: str = "",
+                project: str = ""):
+    """The catalogue this person may see, filtered the way `emsh ls` asks."""
+    me = request.state.user
+    rows = _cli_visible_targets(me, protocol.strip().lower(), env.strip())
+    if project:
+        p = project.strip().lower()
+        rows = [t for t in rows if p in ((t.get("project_name") or "").lower(),
+                                         (t.get("pid") or "").lower())]
+    if q:
+        needle = q.strip().lower()
+        rows = [t for t in rows if any(
+            needle in str(t.get(k) or "").lower()
+            for k in ("name", "address", "hostname", "label", "env",
+                      "project_name", "region_name"))]
+    return _cli_json({"targets": [_cli_target(me, t) for t in rows],
+                      "session_times": [l for _m, l in pam.SESSION_TIMES]})
+
+
+def _cli_target_or_404(request: Request, tid: str):
+    me = request.state.user
+    t = pam.target(tid)
+    if not t or not rbac.may_target(me, tid, "pam"):
+        # one answer for "no such target" and "not yours", so this cannot be
+        # used to find out which ids exist
+        return None, _cli_json({"error": "no target by that id is yours"}, 404)
+    return t, None
+
+
+@app.get("/api/cli/v1/targets/{tid}")
+def cli_target(request: Request, tid: str):
+    t, no = _cli_target_or_404(request, tid)
+    if no:
+        return no
+    me = request.state.user
+    out = _cli_target(me, t)
+    out["pending_request"] = next(
+        (r["id"] for r in pam_access.mine(me.get("email", ""))
+         if r["target_id"] == tid and r["state"] == "pending"), "")
+    out["open_url"] = f"{_cli_base(request)}{_cli_open_path(t)}"
+    return _cli_json(out)
+
+
+def _cli_open_path(t: dict) -> str:
+    """Where a browser opens this target: the terminal page for SSH, the
+    recorded console for a desktop or a recorded browser, the launch (which
+    leaves the audit line) for a web application opened directly."""
+    tid = urllib.parse.quote(t["id"])
+    if t.get("protocol") == "ssh":
+        return f"/pam/targets/{tid}/terminal"
+    if t.get("needs_guac"):
+        return f"/pam/targets/{tid}/console"
+    if t.get("web"):
+        return f"/pam/targets/{tid}/launch"
+    return f"/pam/targets/{tid}"
+
+
+def _cli_request_view(r: dict) -> dict:
+    return {k: r.get(k) for k in ("id", "who", "target_id", "target_name",
+                                  "reason", "ticket", "minutes", "state",
+                                  "seconds_left", "created", "decided",
+                                  "decided_by", "note", "starts", "ends")}
+
+
+@app.get("/api/cli/v1/requests")
+def cli_requests(request: Request, scope: str = "mine"):
+    me = request.state.user
+    if scope in ("pending", "decided"):
+        if not rbac.may_area(me, "pam_approve"):
+            return _cli_json({"error": "deciding requests needs “Privileged "
+                                       "Access: approve”"}, 403)
+        vis = rbac.visible_targets(me, "pam_approve")
+        rows = (pam_access.pending(vis) if scope == "pending"
+                else pam_access.recent(vis))
+    else:
+        rows = pam_access.mine(me.get("email", ""))
+    return _cli_json({"requests": [_cli_request_view(r) for r in rows]})
+
+
+@app.post("/api/cli/v1/requests")
+async def cli_request_new(request: Request):
+    """File an access request -- the Requests tab's form, from a terminal."""
+    me = request.state.user
+    body = await _cli_body(request)
+    tid = str(body.get("target") or "")
+    t, no = _cli_target_or_404(request, tid)
+    if no:
+        return no
+    if (why := _may_connect(request)) or not _may_target(me, tid):
+        return _cli_json({"error": why or "your roles do not include this "
+                                          "target"}, 403)
+    try:
+        r = pam_access.file_request(me.get("email", ""), t,
+                                    str(body.get("reason") or ""),
+                                    str(body.get("ticket") or ""),
+                                    body.get("minutes") or 0)
+    except pam_access.Refused as e:
+        return _cli_json({"error": str(e)}, 400)
+    auth.audit(me, "pam_request_created", t["name"],
+               f"{r['minutes']} min — {r['reason']} [{r['ticket']}] ({r['id']})"
+               + _cli_from(request.state.cli_token), _client_ip(request))
+    await run_in_threadpool(_pam_tell_approvers, r)
+    return _cli_json({"request": _cli_request_view(r)})
+
+
+@app.post("/api/cli/v1/requests/{rid}/cancel")
+def cli_request_cancel(request: Request, rid: str):
+    me = request.state.user
+    try:
+        r = pam_access.cancel(rid, me.get("email", ""))
+    except pam_access.Refused as e:
+        return _cli_json({"error": str(e)}, 400)
+    auth.audit(me, "pam_request_cancelled", r["target_name"],
+               rid + _cli_from(request.state.cli_token), _client_ip(request))
+    return _cli_json({"request": _cli_request_view(r)})
+
+
+@app.post("/api/cli/v1/requests/{rid}/decide")
+async def cli_request_decide(request: Request, rid: str):
+    """Approve or deny, with the page's own rules: the approver grant on the
+    request's target, and never one's own request (pam_access.decide)."""
+    me = request.state.user
+    body = await _cli_body(request)
+    r = pam_access.get(rid)
+    if not r:
+        return _cli_json({"error": "that request is gone"}, 404)
+    if not rbac.may_target(me, r["target_id"], "pam_approve"):
+        auth.audit(me, "pam_request_decide_denied", r["target_name"],
+                   rid + _cli_from(request.state.cli_token), _client_ip(request))
+        return _cli_json({"error": "deciding this request needs “Privileged "
+                                   "Access: approve” on its target"}, 403)
+    approve = bool(body.get("approve"))
+    try:
+        r = pam_access.decide(rid, me.get("email", ""), approve,
+                              str(body.get("note") or ""))
+    except pam_access.Refused as e:
+        return _cli_json({"error": str(e)}, 400)
+    word = "approved" if approve else "denied"
+    auth.audit(me, f"pam_request_{word}", r["target_name"],
+               f"{r['who']} — {r['minutes']} min ({rid})"
+               + (f" — {r['note']}" if r["note"] else "")
+               + _cli_from(request.state.cli_token), _client_ip(request))
+    base = _cli_base(request)
+    await run_in_threadpool(
+        _pam_mail, r["who"], f"Access request {word}: {r['target_name']}",
+        f"{me.get('email', '')} {word} your request for {r['minutes']} minutes "
+        f"on {r['target_name']}."
+        + (f"\n\nNote: {r['note']}" if r["note"] else "")
+        + (f"\n\nOpen it: {base}/pam/targets/{r['target_id']}" if approve
+           else "") + "\n")
+    return _cli_json({"request": _cli_request_view(r)})
+
+
+_CLI_SESSION_KEYS = ("id", "target_id", "target_name", "protocol", "who",
+                     "address", "started", "ended", "seconds", "took",
+                     "status", "rec_kind", "cmd_count", "reason", "ticket",
+                     "session_time", "project_name", "region_name")
+
+
+@app.get("/api/cli/v1/sessions")
+def cli_sessions(request: Request, who: str = "", target: str = "",
+                 limit: int = 50):
+    """Recorded sessions this person may read, newest first."""
+    me = request.state.user
+    rows = pam.sessions(who=who.strip().lower(), target_id=target.strip(),
+                        visible=rbac.visible_targets(me, "pam"))
+    limit = max(1, min(int(limit or 50), 1000))
+    return _cli_json({"sessions": [{k: r.get(k) for k in _CLI_SESSION_KEYS}
+                                   for r in rows[:limit]]})
+
+
+@app.get("/api/cli/v1/sessions/live")
+def cli_sessions_live(request: Request):
+    me = request.state.user
+    rows = pam.active_sessions(rbac.visible_targets(me, "pam"))
+    return _cli_json({"sessions": [
+        {k: r.get(k) for k in ("id", "who", "target", "target_id", "address",
+                               "protocol", "since", "seconds", "took",
+                               "recorded", "watchable", "ip")}
+        for r in rows]})
+
+
+@app.get("/api/cli/v1/sessions/{sid}")
+def cli_session(request: Request, sid: str):
+    row, ok = _pam_session_scoped(request, sid)
+    if not row or not ok:
+        return _cli_json({"error": "no recording by that id is yours"}, 404)
+    pam._placed([row])
+    out = {k: row.get(k) for k in _CLI_SESSION_KEYS}
+    out["has_recording"] = bool(pam.session_rec_path(sid))
+    out["integrity"] = pam.session_integrity(sid)
+    out["replay_url"] = f"{_cli_base(request)}/pam/sessions/{urllib.parse.quote(sid)}"
+    return _cli_json(out)
+
+
+@app.get("/api/cli/v1/sessions/{sid}/recording")
+def cli_session_recording(request: Request, sid: str):
+    # the page's own handler: its scope check, and its audit line
+    return pam_session_recording(request, sid)
+
+
+@app.get("/api/cli/v1/sessions/{sid}/commands")
+def cli_session_commands(request: Request, sid: str):
+    return pam_session_commands(request, sid)
+
+
+@app.get("/api/cli/v1/sessions/{sid}/live")
+def cli_session_watch(request: Request, sid: str, frm: int = 0):
+    return pam_watch_session(request, sid, frm)
+
+
+@app.post("/api/cli/v1/sessions/{sid}/kill")
+def cli_session_kill(request: Request, sid: str):
+    return pam_kill_session(request, sid)
+
+
+@app.get("/api/cli/v1/targets/{tid}/files")
+def cli_files_list(request: Request, tid: str, path: str = "."):
+    return pam_sftp_list(request, tid, path)
+
+
+@app.get("/api/cli/v1/targets/{tid}/files/get")
+def cli_files_get(request: Request, tid: str, path: str = ""):
+    return pam_sftp_get(request, tid, path)
+
+
+@app.post("/api/cli/v1/targets/{tid}/files/put")
+async def cli_files_put(request: Request, tid: str):
+    return await pam_sftp_put(request, tid)
+
+
+@app.get("/api/cli/v1/sops")
+def cli_sops(request: Request, q: str = ""):
+    """The runbooks, for `emsh sops` -- read with the `pam` area, like the
+    tab beside the terminal."""
+    needle = q.strip().lower()
+    rows = [s for s in sops.every()
+            if not needle or needle in (s.get("title", "") + " "
+                                        + s.get("summary", "") + " "
+                                        + " ".join(s.get("tags") or [])).lower()]
+    return _cli_json({"sops": [{k: s.get(k) for k in ("id", "title", "summary",
+                                                     "tags", "updated")}
+                               for s in rows]})
+
+
+@app.get("/api/cli/v1/sops/{sop_id}")
+def cli_sop(request: Request, sop_id: str):
+    s = sops.one(sop_id)
+    if not s:
+        return _cli_json({"error": "no SOP by that id"}, 404)
+    return _cli_json({k: s.get(k) for k in ("id", "title", "summary", "tags",
+                                            "updated", "body")})
+
+
+# ── emsh: the browser half of a sign-in ────────────────────────
+_CLI_B64 = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+
+
+def _cli_page(request: Request, **kw):
+    return templates.TemplateResponse(request, "cli_authorize.html",
+                                      ctx(request, **kw))
+
+
+def _cli_browser_args(src) -> dict | None:
+    """The loopback sign-in's parameters, or None when they are not ones emsh
+    sends: a port a listener could have, a PKCE challenge, a state."""
+    try:
+        port = int(str(src.get("port") or ""))
+    except ValueError:
+        return None
+    challenge = str(src.get("challenge") or "")
+    state = str(src.get("state") or "")
+    if not (1024 <= port <= 65535 and _CLI_B64.match(state)
+            and _CLI_B64.match(challenge) and len(challenge) >= 43):
+        return None
+    return {"port": port, "challenge": challenge, "state": state,
+            "host": cli._clip(src.get("host"), cli.HOST_MAX),
+            "client": cli._clip(src.get("client"), cli.CLIENT_MAX),
+            "os": cli._clip(src.get("os"), 40)}
+
+
+def _cli_page_refusal(me) -> str:
+    if not cli.enabled():
+        return CLI_OFF
+    return cli.may_use(me)
+
+
+@app.get("/cli/authorize", response_class=HTMLResponse)
+def cli_authorize_page(request: Request):
+    """`emsh login --browser` opens this. The person is signed in by now (the
+    middleware sent them through the sign-in page, keeping this address), so
+    all that is left is to say yes, to THIS machine."""
+    me = getattr(request.state, "user", None)
+    args = _cli_browser_args(request.query_params)
+    if not args:
+        return _cli_page(request, mode="error",
+                         err="this sign-in link did not come from emsh — run "
+                             "emsh login again in your terminal")
+    if (why := _cli_page_refusal(me)):
+        return _cli_page(request, mode="error", err=why)
+    return _cli_page(request, mode="browser", a=args,
+                     hours=env.SESSION_HOURS)
+
+
+@app.post("/cli/authorize", response_class=HTMLResponse)
+async def cli_authorize_decide(request: Request):
+    me = getattr(request.state, "user", None)
+    f = await request.form()
+    args = _cli_browser_args(f)
+    if not args:
+        return _cli_page(request, mode="error",
+                         err="this sign-in did not come from emsh — run emsh "
+                             "login again in your terminal")
+    if (why := _cli_page_refusal(me)):
+        return _cli_page(request, mode="error", err=why)
+    back = f"http://127.0.0.1:{args['port']}/callback"
+    if str(f.get("action") or "") != "approve":
+        auth.audit(me, "cli_signin_refused", "emsh",
+                   f"in the browser{(' — ' + args['host']) if args['host'] else ''}",
+                   _client_ip(request))
+        # The terminal is told, so it stops waiting rather than timing out.
+        return _cli_page(request, mode="sent", approved=False,
+                         back=back + "?" + urllib.parse.urlencode(
+                             {"error": "access_denied", "state": args["state"]}))
+    code = cli.browser_code(me["id"], args["challenge"], args["client"],
+                            args["host"], args["os"])
+    # NOT A REDIRECT. The Content-Security-Policy's `form-action 'self'`
+    # covers where a form's response redirects to, and the loopback is
+    # another origin: a 303 there is refused by the browser. The page goes
+    # there itself, with a link to press if its script does not run.
+    return _cli_page(request, mode="sent", approved=True,
+                     back=back + "?" + urllib.parse.urlencode(
+                         {"code": code, "state": args["state"]}))
+
+
+@app.get("/cli/device", response_class=HTMLResponse)
+def cli_device_page(request: Request):
+    """`emsh login --code` shows a code; it is typed here."""
+    me = getattr(request.state, "user", None)
+    if (why := _cli_page_refusal(me)):
+        return _cli_page(request, mode="error", err=why)
+    return _cli_page(request, mode="device")
+
+
+@app.post("/cli/device", response_class=HTMLResponse)
+async def cli_device_check(request: Request):
+    me = getattr(request.state, "user", None)
+    if (why := _cli_page_refusal(me)):
+        return _cli_page(request, mode="error", err=why)
+    f = await request.form()
+    typed = str(f.get("code") or "")
+    keys = (("cli_device", me["id"]),)
+    if (left := throttle.wait(*keys)):
+        return _cli_page(request, mode="device", code=typed,
+                         err="too many wrong codes — try again in "
+                             + throttle.words(left))
+    row = cli.device_by_code(typed)
+    if not row:
+        throttle.fail(*keys)
+        return _cli_page(request, mode="device", code=typed,
+                         err="that code is not one a terminal is waiting with "
+                             "— check it, or run emsh login again for a new one")
+    return _cli_page(request, mode="device_confirm", row=row,
+                     code=cli.norm_code(typed), hours=env.SESSION_HOURS)
+
+
+@app.post("/cli/device/decide", response_class=HTMLResponse)
+async def cli_device_decide(request: Request):
+    me = getattr(request.state, "user", None)
+    if (why := _cli_page_refusal(me)):
+        return _cli_page(request, mode="error", err=why)
+    f = await request.form()
+    # Found again BY THE CODE, never by an id from the form alone: the code is
+    # what proves the person is looking at the terminal they are approving.
+    row = cli.device_by_code(str(f.get("code") or ""))
+    if not row:
+        return _cli_page(request, mode="device",
+                         err="that code has expired — run emsh login again")
+    approve = str(f.get("action") or "") == "approve"
+    cli.device_decide(row["id"], me["id"], approve)
+    if not approve:
+        auth.audit(me, "cli_signin_refused", "emsh",
+                   f"code {row['user_code']}"
+                   + (f" — {row['host']}" if row["host"] else ""),
+                   _client_ip(request))
+    return _cli_page(request, mode="device_done", approved=approve)
+
+
+# ── emsh: installing it ────────────────────────────────────────
+# Every portal hands out the client that matches it, built into the image
+# (Dockerfile, stage `emsh`), so an installation with no way out to the
+# internet can still give its people the command line.
+_CLI_FILE = re.compile(
+    r"^(emsh_[0-9A-Za-z.+-]{1,40}_(linux|darwin|windows)_(amd64|arm64)"
+    r"\.(tar\.gz|zip)|SHA256SUMS)$")
+
+
+def _cli_dist() -> str:
+    return os.environ.get("PORTAL_CLI_DIST") or "/opt/emsh/dist"
+
+
+def _cli_dist_version() -> str:
+    """The version of the clients this image carries, from their checksums."""
+    try:
+        with open(os.path.join(_cli_dist(), "SHA256SUMS"), encoding="utf-8") as fh:
+            for line in fh:
+                m = re.search(r"emsh_([0-9A-Za-z.+-]+)_(linux|darwin|windows)_", line)
+                if m:
+                    return m.group(1)
+    except OSError:
+        pass
+    return ""
+
+
+@app.get("/cli/download/{name}")
+def cli_download(name: str):
+    if not _CLI_FILE.match(name or ""):
+        raise HTTPException(status_code=404, detail="no such file")
+    path = os.path.join(_cli_dist(), name)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="no such file")
+    return FileResponse(path, media_type="application/octet-stream"
+                        if name != "SHA256SUMS" else "text/plain",
+                        filename=name)
+
+
+def _cli_script(request: Request, name: str, media: str) -> Response:
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "..", "cli", "install", name),
+              encoding="utf-8") as fh:
+        text = fh.read()
+    text = (text.replace("@@BASE@@", _cli_base(request))
+                .replace("@@VERSION@@", _cli_dist_version() or env.VERSION))
+    return Response(text, media_type=media)
+
+
+@app.get("/cli/install.sh")
+def cli_install_sh(request: Request):
+    return _cli_script(request, "install.sh", "text/x-shellscript")
+
+
+@app.get("/cli/install.ps1")
+def cli_install_ps1(request: Request):
+    return _cli_script(request, "install.ps1", "text/plain")
+
+
+@app.get("/pam/cli", response_class=HTMLResponse)
+def pam_cli_page(request: Request, msg: str = "", err: str = ""):
+    """How to install and use emsh, with this portal's own address filled in,
+    and this person's command-line sign-ins."""
+    me = getattr(request.state, "user", None) or {}
+    return templates.TemplateResponse(
+        request, "pam_cli.html",
+        ctx(request, base=_cli_base(request), cli_on=cli.enabled(),
+            dist=_cli_dist_version(), signins=cli.tokens(me.get("id", "")),
+            msg=msg, err=err, hours=env.SESSION_HOURS))
+
+
+@app.post("/pam/cli/revoke")
+async def pam_cli_revoke(request: Request):
+    """Sign one of your own terminals out."""
+    me = getattr(request.state, "user", None) or {}
+    f = await request.form()
+    got = cli.revoke(str(f.get("id") or ""), me.get("id", ""))
+    if got:
+        auth.audit(me, "cli_signout", "emsh",
+                   f"{got['id']}" + (f" on {got['host']}" if got["host"] else "")
+                   + " — signed out from the browser", _client_ip(request))
+    return RedirectResponse("/pam/cli?msg=" + urllib.parse.quote(
+        "signed out" if got else "nothing to sign out"), 303)
+
+
+@app.post("/settings/pam/cli/revoke")
+async def settings_pam_cli_revoke(request: Request):
+    """Sign anybody's terminal out -- somebody has to be able to end the
+    sign-in of a laptop that was lost or a person who has left."""
+    me = getattr(request.state, "user", None)
+    f = await request.form()
+    got = cli.revoke(str(f.get("id") or ""))
+    if got:
+        owner = (auth.by_id(got["uid"]) or {}).get("email", got["uid"])
+        auth.audit(me, "cli_signout", "emsh",
+                   f"{got['id']} of {owner}"
+                   + (f" on {got['host']}" if got["host"] else ""),
+                   _client_ip(request))
+    return RedirectResponse("/settings/pam?msg=" + urllib.parse.quote(
+        "signed out" if got else "nothing to sign out") + "#cli", 303)
+
+
 # ── MCP: the portal as tools an AI client can call ─────────────
 @app.post("/mcp")
 async def mcp_rpc(request: Request):
@@ -8271,6 +9161,8 @@ def settings_pam(request: Request, msg: str = ""):
             web_clusters=webseat.cluster_options(),
             clipboard_rules=pam.CLIPBOARD,
             ca=sshca.config(), ca_minutes=sshca.VALID_MINUTES,
+            cli_signins=cli.tokens(),
+            cli_owner={u["id"]: u.get("email", "") for u in auth.users().values()},
             rec_mb=round(pam.store_bytes() / (1024 * 1024), 1)))
 
 
@@ -8308,8 +9200,10 @@ async def settings_pam_save(request: Request):
     on = was_on if env.pam_only() else bool(f.get("enabled"))
     was_web = pam.config()["web_browser"]
     was_agents = pam.config()["agents"]
+    was_cli = pam.config()["cli_enabled"]
     pam.save_config(enabled=on, allow_connect=now,
                     record_sessions=bool(f.get("record_sessions")),
+                    cli_enabled=bool(f.get("cli_enabled")),
                     guacd_host=f.get("guacd_host"),
                     guacd_port=f.get("guacd_port"),
                     guacd_image=f.get("guacd_image"),
@@ -8362,10 +9256,20 @@ async def settings_pam_save(request: Request):
                    "this installation",
                    f"browsers in {pam.config()['web_cluster'] or 'no cluster'}"
                    f"/{pam.config()['web_namespace']}", _client_ip(request))
-    # And a fourth: AI agents are a new kind of caller on SSH targets.
+    # A fourth: AI agents are a new kind of caller on SSH targets.
     if was_agents != bool(f.get("agents")):
         auth.audit(me, "pam_agents_" + ("enabled" if f.get("agents") else "disabled"),
                    "this installation", "", _client_ip(request))
+    # And a fifth: the command line is a door, and closing or opening one is
+    # worth a line of its own.
+    if was_cli != bool(f.get("cli_enabled")):
+        ended = 0 if f.get("cli_enabled") else cli.revoke_all()
+        auth.audit(me, "pam_cli_" + ("enabled" if f.get("cli_enabled")
+                                     else "disabled"),
+                   "this installation", "emsh, the command line"
+                   + (f" — {ended} terminal sign-in{'s' if ended != 1 else ''} ended"
+                      if ended else ""),
+                   _client_ip(request))
     return RedirectResponse("/settings/pam?msg=saved", 303)
 
 
@@ -18284,6 +19188,8 @@ def profile(request: Request, msg: str = "", err: str = "", enrol: str = ""):
             mcp_json=mcp.client_json(_mcp_base(request), fresh),
             pk_mine=passkeys.for_user(me["id"]),
             pk_ready=passkeys.readiness(_pk_base(request)),
+            cli_on=cli.enabled() and rbac.may_area(me, "pam"),
+            cli_n=len(cli.tokens(me["id"])) if cli.enabled() else 0,
             msg=msg, err=err))
 
 

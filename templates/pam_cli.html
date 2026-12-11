@@ -1,0 +1,221 @@
+{% extends "base.html" %}
+{% block crumbs %}<a href="/pam">Privileged Access</a> <span class="sep">/</span>
+  <b>Command line</b>{% endblock %}
+{% block content %}
+{#- emsh: install it, sign in, use it -- with THIS portal's address filled in,
+    because a command to copy that still says "your-portal.example.com" is a
+    command somebody has to edit before it works. -#}
+<style>
+  .cli-wrap{max-width:900px;}
+  .cli-code{border:1px solid var(--line);border-radius:10px;background:var(--well);
+    overflow:hidden;margin:0 0 12px;}
+  .cli-code-h{display:flex;align-items:center;gap:10px;padding:8px 12px;
+    border-bottom:1px solid var(--line);background:var(--panel2);}
+  .cli-code-h span{font-size:11px;color:var(--muted);font-weight:600;}
+  .cli-code-h .sp{flex:1;}
+  .cli-code pre{margin:0;padding:12px 14px;font-size:12px;line-height:1.6;
+    white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text);}
+  .cli-copy{padding:4px 11px;font-size:11px;background:var(--panel);
+    border:1px solid var(--line);border-radius:7px;color:var(--muted);
+    cursor:pointer;flex:none;}
+  .cli-copy:hover{border-color:var(--accent-ink);color:var(--text);}
+  .cli-copy.done{color:var(--ok-ink);border-color:var(--ok-line);}
+  .cli-os{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 12px;}
+  .cli-os button{padding:5px 12px;font-size:12px;border-radius:8px;
+    background:var(--panel);border:1px solid var(--line);color:var(--muted);}
+  .cli-os button.on{color:var(--text);border-color:var(--accent-ink);
+    background:var(--panel2);}
+  .cli-pane[hidden]{display:none;}
+  .cli-cmds{display:grid;grid-template-columns:minmax(0,max-content) minmax(0,1fr);
+    gap:7px 18px;font-size:12.5px;margin:4px 0 0;}
+  .cli-cmds code{white-space:nowrap;}
+  .cli-cmds dd{margin:0;color:var(--text2);}
+  @media (max-width:640px){
+    .cli-cmds{grid-template-columns:minmax(0,1fr);gap:2px 0;}
+    .cli-cmds dd{margin:0 0 8px;}
+    .cli-cmds code{white-space:normal;overflow-wrap:anywhere;}
+  }
+  .cli-signins{width:100%;border-collapse:collapse;font-size:12.5px;}
+  .cli-signins th,.cli-signins td{text-align:left;padding:7px 8px;
+    border-top:1px solid var(--line);vertical-align:top;}
+  .cli-signins th{font-size:11px;color:var(--muted);font-weight:600;border-top:0;}
+  .cli-scroll{overflow-x:auto;}
+</style>
+
+<div class="page-head"><div>
+  <h1>Command line</h1>
+  <p class="sub"><b>emsh</b> opens the same recorded sessions from your own
+    terminal: list your targets, open a shell or run one command, copy files,
+    ask for access and replay recordings. Every gate the browser asks for is
+    asked there too.</p>
+</div></div>
+
+{% if msg %}<div class="flash ok">✓ {{ msg }}</div>{% endif %}
+{% if err %}<div class="flash err">⚠ {{ err }}</div>{% endif %}
+{% if not cli_on %}
+<div class="flash">Command-line access is switched off for this installation,
+  so emsh cannot sign in here.{% if may('settings') %}
+  <a href="/settings/pam#cli">Turn it on in Settings → Privileged Access</a>.{% endif %}</div>
+{% endif %}
+
+<div class="cli-wrap">
+<div class="card"><div class="card-h">1 · Install emsh</div><div class="card-b">
+  <div class="cli-os" role="tablist">
+    <button type="button" class="on" data-os="mac">macOS</button>
+    <button type="button" data-os="linux">Linux</button>
+    <button type="button" data-os="win">Windows</button>
+  </div>
+  {# The public packages are EnvMap's own (envmap.tech/packages, the tap on
+     GitHub), like the Docs link in the sidebar. The script below each is
+     this portal's own copy, for a network that cannot reach them. #}
+  {% set brew_cmd %}brew tap ammar-hassoun/envmap
+brew trust ammar-hassoun/envmap
+brew install envmap{% endset %}
+  {% set apt_cmd %}sudo curl -fsSLo /usr/share/keyrings/envmap.gpg https://envmap.tech/packages/envmap.gpg
+echo "deb [signed-by=/usr/share/keyrings/envmap.gpg] https://envmap.tech/packages/apt stable main" | sudo tee /etc/apt/sources.list.d/envmap.list >/dev/null
+sudo apt update && sudo apt install envmap{% endset %}
+  {% set rpm_cmd %}sudo curl -fsSLo /etc/yum.repos.d/envmap.repo https://envmap.tech/packages/rpm/envmap.repo
+sudo dnf install envmap{% endset %}
+  <div class="cli-pane" data-pane="mac">
+    <div class="cli-code"><div class="cli-code-h"><span>Homebrew · Apple silicon or Intel</span><span class="sp"></span>
+      <button type="button" class="cli-copy" data-copy="{{ brew_cmd|forceescape }}">copy</button></div>
+      <pre>{{ brew_cmd|forceescape }}</pre></div>
+    <p class="sub" style="margin:0 0 12px;">The first two lines are once per
+      Mac: Homebrew installs from another tap only once you trust it. Then it
+      is <code>brew install envmap</code>, and <code>brew upgrade envmap</code>
+      for a new release.</p>
+    <div class="cli-code"><div class="cli-code-h"><span>Without Homebrew, from this portal</span><span class="sp"></span>
+      <button type="button" class="cli-copy" data-copy="curl -fsSL {{ base }}/cli/install.sh | sh">copy</button></div>
+      <pre>curl -fsSL {{ base }}/cli/install.sh | sh</pre></div>
+  </div>
+  <div class="cli-pane" data-pane="linux" hidden>
+    <div class="cli-code"><div class="cli-code-h"><span>Debian, Ubuntu · apt</span><span class="sp"></span>
+      <button type="button" class="cli-copy" data-copy="{{ apt_cmd|forceescape }}">copy</button></div>
+      <pre>{{ apt_cmd|forceescape }}</pre></div>
+    <div class="cli-code"><div class="cli-code-h"><span>Fedora, RHEL, Rocky, Alma, Amazon Linux · dnf or yum</span><span class="sp"></span>
+      <button type="button" class="cli-copy" data-copy="{{ rpm_cmd|forceescape }}">copy</button></div>
+      <pre>{{ rpm_cmd|forceescape }}</pre></div>
+    <p class="sub" style="margin:0 0 12px;">Adding the repository is once per
+      machine. Then it is <code>apt install envmap</code>,
+      <code>dnf install envmap</code> or <code>yum install envmap</code>, and
+      updates come with the system's own. Every package and index is signed;
+      dnf and yum ask you to accept EnvMap's key on the first install.</p>
+    <div class="cli-code"><div class="cli-code-h"><span>Any distribution, from this portal · amd64 or arm64</span><span class="sp"></span>
+      <button type="button" class="cli-copy" data-copy="curl -fsSL {{ base }}/cli/install.sh | sh">copy</button></div>
+      <pre>curl -fsSL {{ base }}/cli/install.sh | sh</pre></div>
+    <p class="sub" style="margin:0;">The script puts <code>emsh</code> in
+      <code>/usr/local/bin</code> when it may write there and in
+      <code>~/.local/bin</code> when it may not, and checks the download
+      against this portal's checksums first.</p>
+  </div>
+  <div class="cli-pane" data-pane="win" hidden>
+    <div class="cli-code"><div class="cli-code-h"><span>PowerShell, from this portal</span><span class="sp"></span>
+      <button type="button" class="cli-copy" data-copy="irm {{ base }}/cli/install.ps1 | iex">copy</button></div>
+      <pre>irm {{ base }}/cli/install.ps1 | iex</pre></div>
+    <p class="sub" style="margin:0;">Windows 10 and 11, in Windows Terminal,
+      PowerShell or the classic console. It installs for you alone, with no
+      administrator rights, and adds <code>emsh</code> to your PATH.</p>
+  </div>
+  <p class="sub" style="margin:10px 0 0;">
+    {% if dist %}This portal carries emsh {{ dist }}:
+    <a href="/cli/download/SHA256SUMS">checksums</a> ·
+    <a href="/cli/download/emsh_{{ dist }}_darwin_arm64.tar.gz">macOS Apple silicon</a> ·
+    <a href="/cli/download/emsh_{{ dist }}_darwin_amd64.tar.gz">macOS Intel</a> ·
+    <a href="/cli/download/emsh_{{ dist }}_linux_amd64.tar.gz">Linux amd64</a> ·
+    <a href="/cli/download/emsh_{{ dist }}_linux_arm64.tar.gz">Linux arm64</a> ·
+    <a href="/cli/download/emsh_{{ dist }}_windows_amd64.zip">Windows x64</a> ·
+    <a href="/cli/download/emsh_{{ dist }}_windows_arm64.zip">Windows Arm</a>
+    {% else %}This portal was built without the emsh downloads, so the
+    commands above have nothing to fetch here.{% endif %}
+    Scoop on Windows, and every other way to install it:
+    <a href="https://envmap.tech/docs/pam/command-line/" target="_blank" rel="noopener">the manual</a>.</p>
+</div></div>
+
+<div class="card"><div class="card-h">2 · Sign in</div><div class="card-b">
+  <div class="cli-code"><div class="cli-code-h"><span>your email, password and authenticator code</span><span class="sp"></span>
+    <button type="button" class="cli-copy" data-copy="emsh login {{ base }}">copy</button></div>
+    <pre>emsh login {{ base }}</pre></div>
+  <dl class="cli-cmds">
+    <dt><code>emsh login --browser</code></dt>
+    <dd>sign in through this page instead: Microsoft, single sign-on or a
+      passkey</dd>
+    <dt><code>emsh login --code</code></dt>
+    <dd>on a server with no browser: it shows a code you type at
+      <code>{{ base }}/cli/device</code></dd>
+  </dl>
+  <p class="sub" style="margin:10px 0 0;">A sign-in lasts
+    {{ hours|round(1)|replace('.0','') }} hours, like the browser's, and ends
+    with your password, your authenticator or your account.</p>
+</div></div>
+
+<div class="card"><div class="card-h">3 · Use it</div><div class="card-b">
+  <dl class="cli-cmds">
+    <dt><code>emsh ls</code></dt><dd>the targets you may open; <code>emsh ls prod</code> filters</dd>
+    <dt><code>emsh ssh</code></dt><dd>choose a target from a list and open a recorded shell</dd>
+    <dt><code>emsh ssh web-01</code></dt><dd>open one by name</dd>
+    <dt><code>emsh ssh web-01 -- uptime</code></dt><dd>run one command, recorded, with its exit status</dd>
+    <dt><code>emsh cp web-01:/var/log/app.log .</code></dt><dd>copy a file down (or up), audited by name and size</dd>
+    <dt><code>emsh request db-prod</code></dt><dd>ask for access where an approval is needed; <code>--wait</code> connects when it is given</dd>
+    <dt><code>emsh requests --pending</code></dt><dd>for approvers: what is waiting, then <code>emsh approve &lt;id&gt;</code></dd>
+    <dt><code>emsh sessions</code></dt><dd>recordings you may read; <code>emsh play &lt;id&gt;</code> replays one in the terminal</dd>
+    <dt><code>emsh open win-jump</code></dt><dd>an RDP, VNC or web target, opened in the browser</dd>
+    <dt><code>emsh help</code></dt><dd>everything else</dd>
+  </dl>
+</div></div>
+
+<div class="card" id="signins"><div class="card-h">Your terminals</div><div class="card-b">
+  {% if signins %}
+  <div class="cli-scroll"><table class="jenkins cli-signins">
+    <tr><th>computer</th><th>signed in</th><th>how</th><th>last used</th><th>ends</th><th></th></tr>
+    {% for s in signins %}
+    <tr><td>{{ s.host or "not named" }}{% if s.os %}<br><span class="dim">{{ s.os }}</span>{% endif %}</td>
+      <td>{{ s.created_at }}<br><span class="dim">from {{ s.ip or "?" }}</span></td>
+      <td>{{ {'password': 'password and code', 'browser': 'in the browser', 'code': 'a typed code'}.get(s.via, s.via) }}</td>
+      <td>{{ s.last_used_at or "not yet" }}</td>
+      <td>{{ s.expires_at }}</td>
+      <td><form method="post" action="/pam/cli/revoke" style="margin:0;">
+        <input type="hidden" name="id" value="{{ s.id }}">
+        <button type="submit" class="btn btn-ghost" style="padding:4px 10px;font-size:12px;">Sign out</button></form></td></tr>
+    {% endfor %}
+  </table></div>
+  {% else %}
+  <p class="sub" style="margin:0;">No terminal is signed in as you.</p>
+  {% endif %}
+</div></div>
+</div>
+
+<script nonce="{{ csp_nonce() }}">
+(function () {
+  var tabs = document.querySelectorAll('.cli-os button');
+  var panes = document.querySelectorAll('.cli-pane');
+  function show(os) {
+    tabs.forEach(function (b) { b.classList.toggle('on', b.dataset.os === os); });
+    panes.forEach(function (p) { p.hidden = p.dataset.pane !== os; });
+  }
+  tabs.forEach(function (b) { b.addEventListener('click', function () { show(b.dataset.os); }); });
+  var ua = navigator.userAgent || '';
+  show(/Windows/i.test(ua) ? 'win' : /Mac/i.test(ua) ? 'mac' : /Linux|X11/i.test(ua) ? 'linux' : 'mac');
+  function done(btn) {
+    var was = btn.dataset.was || btn.textContent; btn.dataset.was = was;
+    btn.textContent = 'copied'; btn.classList.add('done');
+    setTimeout(function () { btn.textContent = was; btn.classList.remove('done'); }, 1500);
+  }
+  function legacy(text, btn) {
+    var ta = document.createElement('textarea'); ta.value = text;
+    ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); done(btn); } catch (e) {}
+    ta.remove();
+  }
+  document.querySelectorAll('[data-copy]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var t = b.dataset.copy;
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(t).then(function () { done(b); },
+                                              function () { legacy(t, b); });
+      } else { legacy(t, b); }
+    });
+  });
+})();
+</script>
+{% endblock %}

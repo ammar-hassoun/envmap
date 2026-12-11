@@ -409,6 +409,23 @@
 </details>
 {% endif %}
 
+{% if cli_on %}
+<details class="acc-sec" id="cli">
+  <summary><span class="acc-chev">{{ glyph('chevron-right', 14) }}</span>
+    <b>Command line · emsh</b>
+    <span class="hint">{% if cli_n %}{{ cli_n }} terminal{{ 's' if cli_n != 1 }} signed in{% else %}no terminal signed in{% endif %}</span>
+  </summary>
+  <div class="acc-secb">
+    <div class="card-b">
+      <p class="sub" style="margin:0;">Open your Privileged Access sessions from
+        your own terminal with <b>emsh</b>: the same targets, gates and
+        recordings as here. <a href="/pam/cli">Install it, and see or sign out
+        the terminals you are signed in on →</a></p>
+    </div>
+  </div>
+</details>
+{% endif %}
+
 <details class="acc-sec" id="appearance">
   <summary><span class="acc-chev">{{ glyph('chevron-right', 14) }}</span>
     <b>Appearance</b>

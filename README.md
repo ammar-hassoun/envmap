@@ -74,6 +74,7 @@ Open SSH, RDP and VNC sessions from the browser. The password or key stays seale
 - Access can wait for another person's approval, for a time window and no longer.
 - SSH targets can use a certificate that EnvMap signs for each session and that expires after five minutes, so no key is stored at all.
 - Runbooks open beside the shell. A step is pasted, never run, until you press Enter.
+- `emsh`, the command-line client for macOS, Linux and Windows, opens the same recorded sessions from your own terminal: `emsh login`, `emsh ls`, `emsh ssh web-01`, `emsh ssh web-01 -- uptime`, `emsh cp`. Same gates, same approvals, same recordings. [How to install it](https://envmap.tech/docs/pam/command-line/).
 
 [The open-source PAM](https://envmap.tech/pam/) · [Compared with JumpServer, Teleport, Warpgate and Guacamole](https://envmap.tech/pam/compare/) · [How the recording is built](https://envmap.tech/blog/how-envmap-records-a-session/) · [How Privileged Access works](https://envmap.tech/docs/pam/overview/)
 

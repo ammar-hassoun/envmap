@@ -85,6 +85,21 @@
             The recording is output only — a value a host asks for without echoing
             (a password) is never in it.</div>
         </div></div>
+
+      <div class="field-row" id="cli"><label>command line</label>
+        <div>
+          <label style="font-weight:400;font-size:13px;cursor:pointer;">
+            <input type="checkbox" name="cli_enabled" value="1"
+                   style="width:auto;vertical-align:-2px;margin-right:7px;"
+                   {% if cfg.cli_enabled %}checked{% endif %}>
+            let people sign in with <b>emsh</b>, the command-line client</label>
+          <div class="sec-note">The same sessions from a terminal: the same
+            permissions, gates, approvals and recordings as the browser's, and
+            nothing outside Privileged Access. A sign-in lasts as long as a
+            browser's and ends with the password, the authenticator or the
+            account. Turning this off ends every terminal at once.
+            <a href="/pam/cli">How people install it</a>.</div>
+        </div></div>
     </div>
   </div>
 
@@ -559,6 +574,36 @@
     {% endif %}
   </div>
 </form>
+
+{#- TERMINALS SIGNED IN WITH emsh (app/cli.py), everybody's: somebody has to
+    be able to end the sign-in of a laptop that was lost. Its own forms,
+    outside the settings form above, like the authority below. -#}
+<div class="card" id="cli-signins">
+  <div class="card-h">Terminals signed in with emsh
+    <span class="hint">{{ cli_signins|length }} live</span></div>
+  <div class="card-b">
+    {% if cli_signins %}
+    <div style="overflow-x:auto;"><table class="jenkins" style="width:100%;font-size:12.5px;">
+      <tr><th style="text-align:left;">who</th><th style="text-align:left;">computer</th>
+        <th style="text-align:left;">signed in</th><th style="text-align:left;">last used</th>
+        <th style="text-align:left;">ends</th><th></th></tr>
+      {% for s in cli_signins %}
+      <tr><td>{{ cli_owner.get(s.uid, s.uid) }}</td>
+        <td>{{ s.host or "not named" }}{% if s.os %} <span class="dim">· {{ s.os }}</span>{% endif %}</td>
+        <td>{{ s.created_at }} <span class="dim">from {{ s.ip or "?" }}</span></td>
+        <td>{{ s.last_used_at or "not yet" }}</td>
+        <td>{{ s.expires_at }}</td>
+        <td><form method="post" action="/settings/pam/cli/revoke" style="margin:0;">
+          <input type="hidden" name="id" value="{{ s.id }}">
+          <button type="submit" class="btn btn-ghost" style="padding:4px 10px;font-size:12px;"
+                  data-confirm="Sign this terminal out? Its owner has to run emsh login again.">Sign out</button></form></td></tr>
+      {% endfor %}
+    </table></div>
+    {% else %}
+    <div class="sec-note" style="margin:0;">No terminal is signed in.</div>
+    {% endif %}
+  </div>
+</div>
 
 {#- THE SSH CERTIFICATE AUTHORITY (app/sshca.py). Its own forms, outside the
     settings form above: making or replacing it is an act, not a setting. -#}

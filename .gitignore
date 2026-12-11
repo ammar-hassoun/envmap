@@ -22,8 +22,10 @@ licence-signing.key
 # written per-build by scripts/release.sh; a source tree is never stamped
 app/_build.py
 
-# release artefacts: images and chart packages are large and rebuildable
-dist/
+# release artefacts: images and chart packages are large and rebuildable.
+# Anchored: cli/tools/dist is source (it builds emsh's archives), and an
+# unanchored dist/ kept it out of git while the image build needs it.
+/dist/
 
 # Security scan artefacts: raw scanner JSON is large, machine-generated and
 # regenerated on every run — the dated markdown reports in security/reports/

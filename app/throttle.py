@@ -56,6 +56,11 @@ LIMITS = {
     "mfa_ip": 50,
     "reset": 3,           # reset links asked for one address
     "reset_ip": 10,
+    # Command-line sign-ins (app/cli.py): a code typed wrong on the approval
+    # page, and one-time codes traded or polled that no terminal was given.
+    "cli_device": 10,
+    "cli_code_ip": 30,
+    "cli_device_new": 30,  # terminals asking for a code to show, per address
 }
 
 # Bounded, because the keys come from strangers: every distinct email a script
