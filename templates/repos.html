@@ -84,6 +84,13 @@
     <span><span class="big">{{ stat.disconnected }}</span>
       <span class="cap">no repository</span>
       <span class="sub">environments with none declared</span></span></a>
+  {# the one tile that leaves this page: the hygiene check reads the same
+     checkouts, and its count is the cache's, never a scan on page load #}
+  <a class="ex-tile {{ 'bad' if hyg.secrets else 'warn' if hyg.actions else 'quiet' }}" href="/repos/hygiene">
+    <span class="ico">{{ glyph("shield", 17) }}</span>
+    <span><span class="big">{{ hyg.total }}</span>
+      <span class="cap">hygiene finding{{ 's' if hyg.total != 1 }}</span>
+      <span class="sub">{{ hyg.secrets }} secret{{ 's' if hyg.secrets != 1 }} · {{ hyg.actions }} unpinned</span></span></a>
 </div>
 {% if show != 'all' %}<div class="region-note">{{ glyph('filter', 13) }} showing
   <b>{{ show }}</b> only — <a href="/repos">show all</a></div>{% endif %}

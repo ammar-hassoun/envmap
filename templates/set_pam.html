@@ -161,6 +161,50 @@
     </div>
   </div>
 
+  {#- AI AGENTS (app/pam_agents.py). Here, not under AI clients, because it
+      is a Privileged Access feature and this is the settings page a PAM-only
+      installation keeps. EnvMap runs no model: the agent is somebody's own
+      client, and this only brokers, asks and records. -#}
+  <div class="card" id="agents">
+    <div class="card-h">AI agents
+      <span class="hint">one command at a time on an SSH target, after a yes, recorded</span></div>
+    <div class="card-b">
+      <div class="field-row"><label>AI agents</label>
+        <div>
+          <label style="font-weight:400;font-size:13px;cursor:pointer;">
+            <input type="checkbox" name="agents" value="1"
+                   style="width:auto;vertical-align:-2px;margin-right:7px;"
+                   {% if cfg.agents %}checked{% endif %}>
+            let people give their own AI client a token to run commands through Privileged Access</label>
+          <div class="sec-note">Off on a new installation. A person holding
+            <b>Privileged Access: connect</b> makes an agent under
+            <a href="/pam?sec=agents">Privileged Access → AI agents</a> and gives it
+            exact SSH targets. Its first command on a target asks the owner (or,
+            where approval is required, another approver) for a window; production
+            asks for the target's name to be typed. Every command and its output is
+            recorded like a session. EnvMap runs no model and nothing extra: the
+            agent is the person's own client, connected to <code>/mcp</code>.
+            Live connections above must be on too.</div>
+        </div></div>
+      <div class="field-row"><label>longest window</label>
+        <div><input type="number" name="agent_max_window" value="{{ cfg.agent_max_window }}"
+               min="15" max="480" style="max-width:140px;"> <span class="hint">minutes</span>
+          <div class="sec-note">The most an approver may grant an agent on a target
+            in one yes, 15 to 480.</div></div></div>
+      <div class="field-row"><label>commands a minute</label>
+        <div><input type="number" name="agent_rate" value="{{ cfg.agent_rate }}"
+               min="1" max="120" style="max-width:140px;"> <span class="hint">per agent</span></div></div>
+      <div class="field-row"><label>output kept</label>
+        <div><input type="number" name="agent_output_kb" value="{{ cfg.agent_output_kb }}"
+               min="4" max="1024" style="max-width:140px;"> <span class="hint">KiB of stdout per command</span>
+          <div class="sec-note">stderr keeps a quarter of this. A command that
+            prints more is stopped there and the answer says so.</div></div></div>
+      <div class="field-row"><label>time per command</label>
+        <div><input type="number" name="agent_timeout" value="{{ cfg.agent_timeout }}"
+               min="5" max="600" style="max-width:140px;"> <span class="hint">seconds</span></div></div>
+    </div>
+  </div>
+
   <div class="card">
     <div class="card-h">RDP / VNC gateway</div>
     <div class="card-b">
@@ -529,9 +573,16 @@
       trusts this authority by having its public key in
       <code>TrustedUserCAKeys</code>:</div>
     <pre style="white-space:pre-wrap;word-break:break-all;font-size:12px;margin:0 0 8px;">{{ ca.public }}</pre>
-    <div class="sec-note" style="margin:0 0 8px;">On each host, as root:</div>
+    <div class="sec-note" style="margin:0 0 8px;">On each host, as root. The
+      last lines name the accounts EnvMap may sign in as there, one file per
+      account (<code>deploy</code> is an example). Without them a certificate
+      opens any account on the host, <code>root</code> included. The principals
+      file applies to every authority the host trusts.</div>
     <pre style="white-space:pre-wrap;word-break:break-all;font-size:12px;margin:0 0 8px;">echo '{{ ca.public }}' &gt; /etc/ssh/envmap_ca.pub
 echo 'TrustedUserCAKeys /etc/ssh/envmap_ca.pub' &gt;&gt; /etc/ssh/sshd_config
+echo 'AuthorizedPrincipalsFile /etc/ssh/envmap_principals/%u' &gt;&gt; /etc/ssh/sshd_config
+mkdir -p /etc/ssh/envmap_principals
+echo deploy &gt; /etc/ssh/envmap_principals/deploy
 systemctl reload sshd    # or: systemctl reload ssh</pre>
     <div class="sec-note">Fingerprint <code>{{ ca.fingerprint }}</code>, made
       {{ ca.created }}{% if ca.created_by %} by {{ ca.created_by }}{% endif %}.</div>

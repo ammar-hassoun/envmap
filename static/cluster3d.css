@@ -296,6 +296,14 @@
 .c3d-link em { font-style: normal; font-size: 10.5px; color: #8fa0d0;
   white-space: nowrap; }
 .c3d-note { font-size: 11px; color: #8fa0d0; margin: 6px 0 0; line-height: 1.4; }
+/* a pipeline's stages, in the order they run, the failed one marked */
+.c3d-stages { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.c3d-stages li { display: flex; gap: 8px; align-items: baseline; padding: 5px 8px; border-radius: 8px;
+  font-size: 12px; line-height: 1.3; color: #dbe4ff; background: rgba(255, 255, 255, .04);
+  border-left: 3px solid var(--c, #8a94a6); }
+.c3d-stages li span { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.c3d-stages li em { font-style: normal; font-size: 10.5px; color: var(--c, #8fa0d0); white-space: nowrap; }
+.c3d-stages li.bad { background: rgba(255, 92, 110, .14); color: #fff; font-weight: 600; }
 .c3d-acts { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 14px; }
 .c3d-acts a { font-size: 12px; font-weight: 600; color: #dfe7ff;
   text-decoration: none; padding: 6px 11px; border-radius: 8px;

@@ -188,10 +188,11 @@ def main_test() -> int:
     check("what it was not given outright is asked for in the view",
           after("--permission-prompt-tool") == "mcp__envmap__doctor_permit")
     allowed = (after("--allowedTools") or "").split(",")
-    check("it may look with everything the portal offers this person, and cure with the doctor's own tools only",
+    check("it may look with everything the portal offers this person; every change, cures included, is asked in the view",
           "mcp__envmap__kubectl_read" in allowed and "mcp__envmap__doctor_note" in allowed
-          and "mcp__envmap__gitops_sync" in allowed and "mcp__envmap__cluster_action" in allowed
+          and "mcp__envmap__gitops_sync" not in allowed and "mcp__envmap__cluster_action" not in allowed
           and "mcp__envmap__cluster_delete" not in allowed and "mcp__envmap__terraform_run" not in allowed
+          and "mcp__envmap__cluster_action" not in (after("--disallowedTools") or "").split(",")
           and all(t.startswith("mcp__envmap__") for t in allowed))
     check("the token is on no command line, and neither is anything said in the view",
           secret.startswith(mcp.TOKEN_PREFIX) and not any(secret in a for a in argv)
@@ -365,7 +366,10 @@ def main_test() -> int:
     allowed, never = doctor_brief.tool_lists(True, ["kubectl_read", "brand_new_reader", "cluster_delete", "gitops_sync"])
     check("a read tool the portal gains later is allowed without a list being edited; a changing one never is",
           "mcp__envmap__brand_new_reader" in allowed and "mcp__envmap__cluster_delete" not in allowed
-          and "mcp__envmap__gitops_sync" in allowed and "mcp__envmap__config_set" not in allowed and "Bash" in never)
+          and "mcp__envmap__config_set" not in allowed and "Bash" in never)
+    check("a cure is asked about in the view each time, never allowed outright (SEC-39)",
+          "mcp__envmap__gitops_sync" not in allowed and "mcp__envmap__gitops_sync" not in never
+          and not any(doctor_brief.PREFIX + t in allowed for t in doctor_brief.CURE))
 
     print("OK" if not bad else f"{bad} FAILED")
     return 1 if bad else 0

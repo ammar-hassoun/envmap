@@ -57,7 +57,7 @@
       <select id="mg_{{ side }}" data-host aria-label="The host on the {{ label }}">
         <option value="">— choose a host —</option>
         {% for h in hosts %}
-        <option value="{{ h.key }}"{% if h.off %} disabled{% endif %}>{{ h.name }} · {{ {'esxi': 'ESXi', 'proxmox': 'Proxmox', 'vcenter': 'vCenter'}.get(h.flavor, 'hypervisor') }}{{ ' · production' if h.production }}{{ (' · ' ~ h.off) if h.off }}</option>
+        <option value="{{ h.key }}"{% if h.off %} disabled{% endif %}>{{ h.name }}{{ (' · ' ~ h.addr) if h.addr }} · {{ {'esxi': 'ESXi', 'proxmox': 'Proxmox', 'vcenter': 'vCenter'}.get(h.flavor, 'hypervisor') }}{{ ' · production' if h.production }}{{ (' · ' ~ h.off) if h.off }}</option>
         {% endfor %}
       </select>
       <button type="button" class="btn btn-ghost tbtn" data-reload disabled title="read this host again"
@@ -94,7 +94,8 @@
 <div class="card"><div class="card-b">
   <div class="sec-note" style="margin:0;">A running VM moves without stopping. A VM that is powered off moves
     too: EnvMap copies its disks with two small helper machines of its own, reads every byte back, and never starts
-    the VM. A VM on Proxmox moves with no sign-in, and so does any VM that is powered off. A running VM on a
+    the VM. Between two nodes of one Proxmox cluster, Proxmox's own live migration moves it: nothing runs inside
+    the VM and no guest agent is needed. A VM on Proxmox moves with no sign-in, and so does any VM that is powered off. A running VM on a
     standalone ESXi host is started from inside, so EnvMap signs in to it: save one sign-in for a host's VMs and
     it is not asked again (it is stored encrypted with the connection, see <a href="/settings/conns/virt">Settings →
     Hypervisors</a>). A network is chosen for you only when it is certain: the network of the same name, the

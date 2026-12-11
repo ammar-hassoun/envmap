@@ -51,7 +51,7 @@ func coreExecutable() (path string, cleanup func(), err error) {
 		f.Close()
 		return fmt.Sprintf("/proc/self/fd/%d", hi), func() { syscall.Close(int(hi)) }, nil
 	}
-	for _, dir := range []string{"/dev/shm", "/run", "/tmp"} {
+	for _, dir := range execCandidates(execDirs, noexecMount) { // F62: never a noexec mount
 		f, err := os.CreateTemp(dir, "envmove-core-")
 		if err != nil {
 			continue
@@ -141,10 +141,8 @@ func leavePlan(id netID, to string, port int, ps *fixSet, plan *storagePlan, sta
 	ip := func(a [4]byte) string { return fmt.Sprintf("%d.%d.%d.%d", a[0], a[1], a[2], a[3]) }
 	fmt.Fprintf(&b, "to %s %d\n", to, port)
 	fmt.Fprintf(&b, "net %s %s %s %s %s\n", id.Name, id.MAC, ip(id.IP), ip(id.Mask), ip(id.GW))
-	for _, c := range cards() {
-		if viaCard == "" || c.MAC != id.MAC { // the transfer card stays behind with the old copy
-			fmt.Fprintf(&b, "nic %s %s\n", c.Name, c.MAC)
-		}
+	for _, c := range movingCards(cards(), id) {
+		fmt.Fprintf(&b, "nic %s %s\n", c.Name, c.MAC)
 	}
 	b.WriteString(afterLine)
 	if floppyToDrop() {
@@ -153,13 +151,25 @@ func leavePlan(id netID, to string, port int, ps *fixSet, plan *storagePlan, sta
 	for _, s := range stay {
 		fmt.Fprintf(&b, "stay %s\n", s)
 	}
+	for _, w := range pciWhere {
+		fmt.Fprintf(&b, "where %s\n", w)
+	}
+	if a, err := pciOf("/sys/class/net/" + id.Name + "/device"); err == nil {
+		fmt.Fprintf(&b, "cardpci %s\n", a)
+	}
+	if ps.acpiOff && targetIRQRoute != "" {
+		fmt.Fprintf(&b, "irqroute %s\n", targetIRQRoute) // switched on before the new devices' drivers start (core.c, irqroute)
+	}
 	for pfn, edits := range ps.byPfn {
 		for _, e := range edits {
-			kind := 0
+			kind, data := 0, e.data
 			if e.keepEndbr {
 				kind = 1
 			}
-			fmt.Fprintf(&b, "patch %d %d %d %x\n", pfn, e.off, kind, e.data)
+			if e.ifWas != nil {
+				kind, data = 2, append(append([]byte(nil), e.ifWas...), e.data...)
+			}
+			fmt.Fprintf(&b, "patch %d %d %d %x\n", pfn, e.off, kind, data)
 		}
 	}
 	for _, c := range ps.clocks {
@@ -183,6 +193,12 @@ func leavePlan(id netID, to string, port int, ps *fixSet, plan *storagePlan, sta
 				ro = 1
 			}
 			fmt.Fprintf(&b, "mount %s %s %d %s\n", m.Was, m.Type, ro, m.Dir)
+			// how it goes back (F72): its flags, its filesystem's options, the place a bind comes from
+			data := m.Data
+			if data == "" {
+				data = "-"
+			}
+			fmt.Fprintf(&b, "mountopt %d %s %s\n", m.Flags, data, m.Bind)
 		}
 	}
 	b.WriteString(verdictLine)
@@ -197,6 +213,8 @@ func leavePlan(id netID, to string, port int, ps *fixSet, plan *storagePlan, sta
 		b.WriteString("flag crash\n")
 	case "die":
 		b.WriteString("flag die\n")
+	case "deadcpu", "deadcpu-arrival", "letgo-stuck":
+		b.WriteString("flag " + os.Getenv("ENVMOVE_TEST") + "\n")
 	}
 	return []byte(b.String())
 }

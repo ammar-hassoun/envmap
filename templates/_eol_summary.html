@@ -1,0 +1,42 @@
+{# The upgrade and end-of-life radar, one line per cluster, on the Expiry
+   radar: deadlines that are not certificates still run out. Read from the
+   radar's cache only (eolradar.summary), so this page never waits on a
+   cluster; one not read yet says so rather than looking clean. #}
+{% if eol_sum and eol_sum.clusters %}
+<div class="card eol-sum" id="eol-radar" style="margin:12px 0;">
+  <div class="card-h" style="flex-wrap:wrap;gap:8px;">
+    <b>Upgrade and end-of-life radar</b>
+    <span class="hint">{{ eol_sum.affected }} of {{ eol_sum.clusters }}
+      cluster{{ 's' if eol_sum.clusters != 1 }} with something to fix{% if eol_sum.reading %}
+      · {{ eol_sum.reading }} still reading{% endif %}</span>
+  </div>
+  <div class="card-b" style="padding-top:4px;">
+    <ul class="eol-sum-list">
+      {% for r in eol_sum.rows[:8] %}
+      <li>
+        <a href="{{ r.href }}"><b>{{ r.name }}</b></a>
+        {% if r.reading %}
+        <span class="sv sv-info">still reading</span>
+        {% else %}
+        {% if r.version %}<span class="hint">{{ r.version }}</span>{% endif %}
+        {% if r.found %}<span class="sv sv-{{ r.worst }}">{{ r.found }} found</span>{% endif %}
+        {% if r.unknown %}<span class="sv sv-medium">{{ r.unknown }} could not check</span>{% endif %}
+        {% if not r.found and not r.unknown %}<span class="sv sv-clean">clear</span>{% endif %}
+        {% if r.titles %}<span class="sec-note eol-sum-t">{{ r.titles|join(' · ') }}</span>{% endif %}
+        {% endif %}
+      </li>
+      {% endfor %}
+    </ul>
+    {% if eol_sum.rows|length > 8 %}
+    <div class="hint">and {{ eol_sum.rows|length - 8 }} more, each on its cluster's Upgrades tab</div>
+    {% endif %}
+  </div>
+</div>
+<style>
+  .eol-sum-list { list-style:none; margin:0; padding:0; }
+  .eol-sum-list li { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 8px;
+    padding:6px 0; border-bottom:1px dashed var(--line); font-size:12.5px; }
+  .eol-sum-list li:last-child { border-bottom:0; }
+  .eol-sum-t { flex-basis:100%; margin:0; overflow-wrap:anywhere; }
+</style>
+{% endif %}

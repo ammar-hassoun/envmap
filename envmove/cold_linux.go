@@ -288,6 +288,13 @@ func coldInit(cfg *bootConfig) {
 			t.disks, t.read, t.sizes = append(t.disks, w), append(t.read, io.ReaderAt(r)), append(t.sizes, n)
 			lg.say("disk %d: %s, %d bytes", i+1, d.name, n)
 		}
+		if len(cfg.Windows) > 0 || len(cfg.WinBoot) > 0 {
+			names := make([]string, len(found))
+			for i, d := range found {
+				names[i] = d.name
+			}
+			t.settle = func() string { return winSettle(t, names, cfg.Windows, cfg.WinBoot, lg.say) }
+		}
 		ln, err := net.Listen("tcp4", fmt.Sprintf(":%d", cfg.Port))
 		if err != nil {
 			fail("%v", err)

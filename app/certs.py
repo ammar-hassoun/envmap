@@ -32,6 +32,19 @@ WHY THE DNS RECORD IS STILL MANUAL
     to paste. The visibility check below exists so that manual step is not also
     a blind one.
 
+    AUTOPILOT IS THE NARROW EXCEPTION, and it is opt-in per certificate. When a
+    person turns on "Renew by itself" for an issued certificate, AND an Edge &
+    DNS connection demonstrably holds a token for the exact zone of every
+    challenge record (asked of the provider with that token, see acmedns), the
+    worker renews it on its own: at the time the CA suggests through ACME
+    Renewal Info when the directory offers it, otherwise when a third of the
+    lifetime is left. It writes the TXT records, waits for them to be visible
+    exactly as a pasted record would, and removes them afterwards. Anything
+    short of that — no token for the zone, a token that is refused — is said
+    plainly as "renewal needs you", and a renewal that fails stays on the
+    certificate, the Expiry radar and the audit log until somebody deals
+    with it. Nothing about the manual path changed.
+
 WHAT IS SEALED
     Both private keys — the ACME account key and the certificate's own key — and
     everything else in an order's blob. A certificate is public, but it sits in
@@ -44,6 +57,7 @@ import base64
 import hashlib
 import json
 import os
+import random
 import re
 import socket
 import struct
@@ -436,7 +450,7 @@ def read_cert(pem: str) -> dict:
     # that claims an automatic renewer while sitting below its own renewal
     # window is proof from its own bytes that nothing is renewing it.
     out = {"not_after": None, "not_before": None, "domains": [], "issuer": "",
-           "serial": "", "partial": False, "error": ""}
+           "issuer_org": "", "serial": "", "partial": False, "error": ""}
     text = (pem or "").strip()
     if not text:
         out["error"] = "no certificate"
@@ -453,6 +467,7 @@ def read_cert(pem: str) -> dict:
         one = x509.load_pem_x509_certificate((leaf[0] if leaf else text).encode())
         out["not_after"] = int(one.not_valid_after_utc.timestamp())
         out["not_before"] = int(one.not_valid_before_utc.timestamp())
+        out["issuer"], out["issuer_org"] = _issuer_names(one)
         out["partial"] = True
         out["error"] = "only the dates could be read from this certificate"
     except Exception as e:                                     # noqa: BLE001
@@ -481,19 +496,35 @@ def cert_facts(pem: str) -> dict:
         ).value.get_values_for_type(x509.DNSName)
     except x509.ExtensionNotFound:
         names = []
-    issuer = ""
-    for attr in leaf.issuer:
-        if attr.oid == NameOID.COMMON_NAME:
-            issuer = str(attr.value)
+    issuer, org = _issuer_names(leaf)
     return {
         "domains": list(names),
         "not_before": int(leaf.not_valid_before_utc.timestamp()),
         "not_after": int(leaf.not_valid_after_utc.timestamp()),
         "issuer": issuer or "unknown",
+        "issuer_org": org,
         "serial": f"{leaf.serial_number:x}",
         "key": key_kind_public(leaf.public_key()),
         "chain_len": len(chain),
     }
+
+
+def _issuer_names(leaf) -> tuple[str, str]:
+    """(common name, organisation) of whoever signed this certificate.
+
+    The organisation is kept beside the name because an intermediate's common
+    name is often generic, and the CA watch list matches on who OPERATES it.
+    """
+    cn = org = ""
+    try:
+        for attr in leaf.issuer:
+            if attr.oid == NameOID.COMMON_NAME and not cn:
+                cn = str(attr.value)
+            elif attr.oid == NameOID.ORGANIZATION_NAME and not org:
+                org = str(attr.value)
+    except Exception:                                          # noqa: BLE001
+        pass
+    return cn, org
 
 
 def key_kind_public(pub) -> str:
@@ -824,10 +855,11 @@ def _ask(server: str, name: str, qtype: int, timeout: float = 2.5) -> list[tuple
     """One question to one server, over UDP and then TCP if the answer did not
     fit. Returns [(type, value)] for the answer section."""
     qid, query = _pack_query(name, qtype)
+    server, port = _server_port(server)
     fam = (socket.AF_INET6 if ":" in server else socket.AF_INET)
     with socket.socket(fam, socket.SOCK_DGRAM) as s:
         s.settimeout(timeout)
-        s.sendto(query, (server, 53))
+        s.sendto(query, (server, port))
         while True:
             buf, _ = s.recvfrom(4096)
             if len(buf) >= 2 and struct.unpack(">H", buf[:2])[0] == qid:
@@ -836,14 +868,28 @@ def _ask(server: str, name: str, qtype: int, timeout: float = 2.5) -> list[tuple
         raise OSError("short DNS answer")
     flags = struct.unpack(">H", buf[2:4])[0]
     if flags & 0x0200:                                    # truncated
-        buf = _ask_tcp(server, query, fam, timeout)
+        buf = _ask_tcp(server, query, fam, timeout, port)
     return _answers(buf)
 
 
-def _ask_tcp(server: str, query: bytes, fam: int, timeout: float) -> bytes:
+def _server_port(server: str) -> tuple[str, int]:
+    """"10.0.0.2", "10.0.0.2:5353" or "[fd00::2]:5353". A resolver on another
+    port is a real shape (a local forwarder, a split-horizon helper), and it is
+    how a test points the portal at a DNS server it runs itself."""
+    m = re.match(r"^\[([0-9a-fA-F:.]+)\]:(\d{1,5})$", server or "")
+    if m:
+        return m.group(1), int(m.group(2))
+    m = re.match(r"^([0-9.]+):(\d{1,5})$", server or "")
+    if m:
+        return m.group(1), int(m.group(2))
+    return (server or "").strip("[]"), 53
+
+
+def _ask_tcp(server: str, query: bytes, fam: int, timeout: float,
+             port: int = 53) -> bytes:
     with socket.socket(fam, socket.SOCK_STREAM) as s:
         s.settimeout(timeout)
-        s.connect((server, 53))
+        s.connect((server, port))
         s.sendall(struct.pack(">H", len(query)) + query)
         head = s.recv(2)
         if len(head) < 2:
@@ -1045,8 +1091,15 @@ def challenge_name(domain: str) -> str:
 def create(user_id: str, domains, ca: str = "le", ca_url: str = "",
            email: str = "", key_source: str = "new", key_type: str = "rsa2048",
            reuse_from: str = "", key_pem_in: str = "", passphrase: str = "",
-           csr_in: str = "", agreed: bool = False) -> str:
+           csr_in: str = "", agreed: bool = False, replaces: str = "",
+           extra: dict | None = None) -> str:
     """Ask the CA for an order and write down what it wants proved.
+
+    `replaces` is the ARI certificate id of the certificate this one renews
+    (RFC 9773 §5), sent only to a CA whose directory offers renewal info.
+    `extra` is merged into the new order's blob at the moment it is written,
+    so a renewal's link to its parent can never be lost to a restart between
+    two writes.
 
     Everything expensive happens here — the account, the order, the challenge
     digests — so that by the time the page renders, the records are final and
@@ -1090,7 +1143,10 @@ def create(user_id: str, domains, ca: str = "le", ca_url: str = "",
     with _create_lock:
         return _open_order(user_id, url, ca, email, key_source, key_type,
                            reuse_from, key_obj, stored_key, csr_pem, names,
-                           dirdoc, acct_key, kid)
+                           dirdoc, acct_key, kid,
+                           replaces=(replaces if dirdoc.get("renewalInfo")
+                                     else ""),
+                           extra=extra)
 
 
 def _same_order(order_url: str) -> str:
@@ -1117,11 +1173,21 @@ def _same_order(order_url: str) -> str:
 
 def _open_order(user_id, url, ca, email, key_source, key_type, reuse_from,
                 key_obj, stored_key, csr_pem, names, dirdoc, acct_key,
-                kid) -> str:
-    status, body, headers = _post(
-        dirdoc, dirdoc["newOrder"],
-        {"identifiers": [{"type": "dns", "value": d} for d in names]},
-        acct_key, kid)
+                kid, replaces: str = "", extra: dict | None = None) -> str:
+    payload = {"identifiers": [{"type": "dns", "value": d} for d in names]}
+    if replaces:
+        payload["replaces"] = replaces
+    status, body, headers = _post(dirdoc, dirdoc["newOrder"], payload,
+                                  acct_key, kid)
+    if replaces and status not in (200, 201) and (
+            b"alreadyReplaced" in body or b"replaces" in body):
+        # The CA will not link this order to the old certificate — it was
+        # already replaced once, or the CA does not know it. The link only
+        # buys a better rate-limit treatment; the certificate is still
+        # wanted, so ask again without it.
+        payload.pop("replaces", None)
+        status, body, headers = _post(dirdoc, dirdoc["newOrder"], payload,
+                                      acct_key, kid)
     if status not in (200, 201):
         raise CertError(f"the CA refused the order: {_problem(status, body)}")
     order = json.loads(body)
@@ -1132,6 +1198,8 @@ def _open_order(user_id, url, ca, email, key_source, key_type, reuse_from,
     if same:
         _note(same, "the same request came in again and the CA gave back "
                     "this order, so it was kept as one order")
+        if extra:
+            _save(same, **extra)
         return same
 
     thumb = thumbprint(acct_key)
@@ -1172,6 +1240,8 @@ def _open_order(user_id, url, ca, email, key_source, key_type, reuse_from,
                 "csr_pem": csr_pem, "order_url": order_url,
                 "finalize_url": order.get("finalize", ""),
                 "authz": authz, "events": [], "blind": 0, "waited_from": 0,
+                "replaces": replaces if "replaces" in payload else "",
+                **(extra or {}),
             })))
     _note(oid, f"order opened with {CAS.get(ca, ('the CA',))[0]} for "
                f"{', '.join(names)}")
@@ -1217,18 +1287,25 @@ def advance(oid: str) -> str:
             return "busy"
         _busy.add(oid)
     try:
-        return _advance(oid)
+        out = _advance(oid)
     except CertError as e:
         _fail(oid, str(e))
-        return "failed"
+        out = "failed"
     except Exception as e:                                    # noqa: BLE001
         # A bug in here must not take the worker down with it, and must not look
         # like a CA failure either.
         _fail(oid, f"the portal hit an internal error: {type(e).__name__}: {e}")
-        return "failed"
+        out = "failed"
     finally:
         with _busy_lock:
             _busy.discard(oid)
+    if out in ("ready", "failed"):
+        # A renewal's outcome belongs to its parent too: the old certificate
+        # is replaced, or the failure is raised on it. Done here so somebody
+        # watching sees it at once; the autopilot pass does it again for an
+        # order a restart left undecided.
+        settle(oid)
+    return out
 
 
 def _fail(oid: str, why: str) -> None:
@@ -1462,13 +1539,31 @@ def remove(oid: str) -> None:
     db.run("DELETE FROM certorders WHERE id = ?", (oid,))
 
 
-def renew(oid: str, user_id: str, same_key: bool = True) -> str:
+def renew(oid: str, user_id: str, same_key: bool = True,
+          who: str = "") -> str:
     """A new order for the same names. Renewal is issuance here — there is no
     shortcut in ACME for "the same thing again", and DNS-01 needs fresh records
-    every time, so pretending otherwise would only hide the work."""
+    every time, so pretending otherwise would only hide the work.
+
+    A certificate on autopilot is renewed the autopilot's way even when a
+    person presses the button: the records are written through the DNS token
+    and the person does not have to paste anything. Every renewal carries
+    `renewal_of`, so when it is issued the old certificate is marked replaced
+    and stops being counted on the Expiry radar.
+    """
     row = _row(oid)
     if not row:
         raise CertError("that certificate is gone")
+    if row["ca"] == EXTERNAL:
+        raise CertError("a provider-signed certificate is renewed by the "
+                        "provider — start a new CSR instead")
+    if (row["d"].get("auto") or {}).get("on"):
+        if not who and user_id:
+            # the audit and the order's history name a person, not an id
+            from . import auth                                # noqa: PLC0415
+            who = (auth.by_id(user_id) or {}).get("email", "")
+        return start_renewal(oid, who=who or user_id or "someone",
+                             user_id=user_id, same_key=same_key)
     d = row["d"]
     has_key = bool(d.get("key_pem"))
     return create(
@@ -1476,7 +1571,8 @@ def renew(oid: str, user_id: str, same_key: bool = True) -> str:
         ca_url=row["ca"], email=d.get("email", ""),
         key_source=("reuse" if (same_key and has_key) else "new"),
         key_type=d.get("key_type") or "rsa2048", reuse_from=oid,
-        agreed=True)
+        agreed=True, replaces=_ari_id_of(row),
+        extra={"renewal_of": oid})
 
 
 def files(oid: str) -> dict:
@@ -1772,7 +1868,10 @@ def _decorate(row: dict) -> dict:
         "expires_on": _stamp(row["expires_at"]),
         "created_on": _stamp(row["created_at"]),
         "opened_on": _stamp(row["created_at"], with_time=True),
-        "expiring": left is not None and left <= 30,
+        # a certificate a renewal already replaced is not "expiring": the
+        # work is done, and its successor carries the date that matters
+        "expiring": (left is not None and left <= 30
+                     and not d.get("replaced_by")),
         "error": d.get("error") or "",
         "dns_note": d.get("dns_note") or "",
         # drives the "Check anyway" button: offered only to an install that
@@ -1795,6 +1894,52 @@ def _decorate(row: dict) -> dict:
         "key_desc": _key_desc(d),
         "has_key": bool(d.get("key_pem")),
         "downloads": sorted(_files_for(row)) if row["status"] == "ready" else [],
+        **_autopilot_fields(row),
+    }
+
+
+def _autopilot_fields(row: dict) -> dict:
+    """What the list, the order page and the Expiry radar say about renewal.
+
+    No network here: eligibility (which asks the DNS provider) is computed
+    only for the one order a page opens.
+    """
+    from . import certwatch                                   # noqa: PLC0415
+    d = row["d"]
+    facts = d.get("facts") or {}
+    auto = d.get("auto") or {}
+    ren = d.get("renewal") or {}
+    sched = schedule(row) if row["status"] == "ready" else {}
+    failed = ren.get("state") == "failed"
+    ari = d.get("ari") or {}
+    return {
+        "auto_on": bool(auto.get("on")) and row["status"] == "ready",
+        "auto_by": auto.get("by", ""),
+        "renewal_state": ren.get("state", ""),
+        "renewal_error": ren.get("error", "") if failed else "",
+        "renewal_failed_on": _stamp(ren.get("failed_at"), True) if failed else "",
+        "renewal_child": ren.get("child", ""),
+        "renewal_attempts": int(ren.get("attempts") or 0),
+        "renewal_gave_up": failed and int(ren.get("attempts") or 0) >= MAX_ATTEMPTS,
+        "renewal_next_try": (_stamp(ren.get("next_try"), True)
+                             if failed and int(ren.get("attempts") or 0)
+                             < MAX_ATTEMPTS else ""),
+        "replaced_by": d.get("replaced_by", ""),
+        "renewal_of": d.get("renewal_of", ""),
+        "renew_at": sched.get("at"),
+        "renew_on": _stamp(sched.get("at")) if sched else "",
+        "renew_due": bool(sched) and time.time() >= sched.get("at", 0),
+        "renew_basis": sched.get("basis", ""),
+        "ari_window": ((_stamp(ari.get("start"), True),
+                        _stamp(ari.get("end"), True))
+                       if ari.get("start") else None),
+        "ari_explain": ari.get("explain", ""),
+        "ari_error": ari.get("error", ""),
+        "issuer": facts.get("issuer", ""),
+        "issuer_org": facts.get("issuer_org", ""),
+        "watch": certwatch.match(facts.get("issuer", ""),
+                                 facts.get("issuer_org", ""),
+                                 facts.get("not_before")),
     }
 
 
@@ -1825,6 +1970,486 @@ def _key_desc(d: dict) -> str:
         return "unreadable"
 
 
+# ── autopilot: renewing by itself, where that is provably possible ─────
+# How often the autopilot looks. Slow on purpose: a certificate's renewal
+# window is weeks wide, and the only fast thing about this is the order
+# itself, which the ordinary 20-second worker already carries.
+AUTO_TICK = 600
+AUTO_FIRST = 45               # seconds after start before the first look
+MAX_STARTS = 3                # renewals started per look, so a bulk expiry
+#                               cannot fire a burst of orders at the CA
+MAX_ARI = 20                  # renewal-info questions per look
+RETRY_AFTER = 12 * 3600       # between automatic attempts after a failure
+MAX_ATTEMPTS = 4              # then it stops retrying and waits for a person
+STUCK = 15 * 60               # a "renewing" mark with no order after this is
+#                               a renewal a restart interrupted
+ARI_MIN, ARI_MAX, ARI_DEFAULT = 3600, 86400, 6 * 3600
+AUTOPILOT = "certificate autopilot"   # the actor in the audit log
+
+
+def _audit(action: str, target: str, detail: str) -> None:
+    from . import auth                                        # noqa: PLC0415
+    auth.audit({"email": AUTOPILOT}, action, target[:200], detail[:400])
+
+
+def _radar_changed() -> None:
+    """The Expiry radar caches its collection; a renewal that just failed or
+    succeeded must not wait out that cache to be seen."""
+    try:
+        from . import expiry                                  # noqa: PLC0415
+        expiry.invalidate()
+    except Exception:                                         # noqa: BLE001
+        pass
+
+
+def challenge_records(domains: list[str]) -> list[str]:
+    return list(dict.fromkeys(challenge_name(d) for d in domains or []))
+
+
+def _ari_id_of(row: dict) -> str:
+    """The certificate id ARI and `replaces` use, or "" when it cannot be
+    made (no certificate yet, or one without an authority key identifier)."""
+    try:
+        return cert_id(row["d"].get("cert_pem") or "")
+    except Exception:                                          # noqa: BLE001
+        return ""
+
+
+def cert_id(pem: str) -> str:
+    """RFC 9773 §4.1: base64url(AKI keyIdentifier) "." base64url(serial).
+
+    The serial is the DER INTEGER's content octets — two's complement, so a
+    serial whose top bit is set carries a leading zero byte. Dropping it
+    produces an id the CA does not recognise, and the CA answers 404 rather
+    than saying why.
+    """
+    chain = _split_chain(pem)
+    if not chain:
+        raise CertError("no certificate")
+    leaf = x509.load_pem_x509_certificate(chain[0].encode())
+    aki = leaf.extensions.get_extension_for_oid(
+        ExtensionOID.AUTHORITY_KEY_IDENTIFIER).value.key_identifier
+    if not aki:
+        raise CertError("the certificate has no authority key identifier")
+    n = leaf.serial_number
+    raw = n.to_bytes(max(1, (n.bit_length() + 8) // 8), "big")
+    return f"{_b64(aki)}.{_b64(raw)}"
+
+
+def _rfc3339(text: str) -> int | None:
+    from datetime import datetime                              # noqa: PLC0415
+    try:
+        return int(datetime.fromisoformat(
+            str(text).strip().replace("Z", "+00:00")).timestamp())
+    except (TypeError, ValueError):
+        return None
+
+
+def poll_ari(oid: str, force: bool = False) -> dict:
+    """Ask the CA when it wants this certificate renewed, and remember it.
+
+    Asked only of a CA whose directory names `renewalInfo`, and no more often
+    than its Retry-After says (clamped to between one hour and one day). The
+    time inside the suggested window is picked at random ONCE per window and
+    kept, as the RFC asks, so a fleet renewing against one CA spreads out
+    instead of arriving together. A window entirely in the past means the CA
+    wants it renewed now — that is how a mass revocation is announced.
+    """
+    row = _row(oid)
+    if not row or row["status"] != "ready" or row["ca"] == EXTERNAL:
+        return {}
+    d = row["d"]
+    have = d.get("ari") or {}
+    now = int(time.time())
+    if not force and have.get("next_at", 0) > now:
+        return have
+    try:
+        url = directory(row["ca"]).get("renewalInfo") or ""
+    except CertError:
+        return have
+    if not url:
+        if have:
+            _save(oid, ari={})
+        return {}
+    try:
+        cid = cert_id(d.get("cert_pem") or "")
+    except Exception:                                          # noqa: BLE001
+        return have
+    try:
+        st, body, headers = _http(url.rstrip("/") + "/" + cid)
+    except CertError as e:
+        got = {**have, "error": str(e)[:200], "next_at": now + ARI_MIN}
+        _save(oid, ari=got)
+        return got
+    try:
+        wait = int(headers.get("Retry-After") or ARI_DEFAULT)
+    except ValueError:
+        wait = ARI_DEFAULT
+    wait = max(ARI_MIN, min(ARI_MAX, wait))
+    if st != 200:
+        got = {**have, "error": f"renewal info: {_problem(st, body)}"[:200],
+               "next_at": now + wait}
+        _save(oid, ari=got)
+        return got
+    try:
+        doc = json.loads(body)
+        win = doc.get("suggestedWindow") or {}
+        start, end = _rfc3339(win.get("start")), _rfc3339(win.get("end"))
+    except ValueError:
+        start = end = None
+        doc = {}
+    if not start or not end or end < start:
+        got = {**have, "error": "the CA's renewal info had no usable window",
+               "next_at": now + wait}
+        _save(oid, ari=got)
+        return got
+    pick = have.get("pick") if (have.get("start"), have.get("end")) == (
+        start, end) else None
+    if not pick:
+        pick = start + int(random.random() * max(0, end - start))
+    if end <= now:
+        pick = now
+    got = {"start": start, "end": end, "pick": int(pick),
+           # a link the CA chose, put on the page: http(s) only, so an
+           # answer cannot become a javascript: href
+           "explain": (str(doc.get("explanationURL") or "")[:300]
+                       if re.match(r"^https?://", str(
+                           doc.get("explanationURL") or "")) else ""),
+           "fetched": now, "next_at": now + wait, "error": ""}
+    if (have.get("start"), have.get("end")) != (start, end):
+        _note(oid, f"the CA suggests renewing between {_stamp(start, True)} "
+                   f"and {_stamp(end, True)} (ACME Renewal Info)")
+    _save(oid, ari=got)
+    return got
+
+
+def schedule(row: dict) -> dict:
+    """When this certificate should be renewed, and on whose say-so.
+
+    {"at": epoch, "basis": "ari" | "lifetime", "window": (start, end) | None}.
+    No network: it reads what poll_ari stored. Without renewal info the rule
+    is a third of the lifetime left — 30 days of a 90-day certificate, 21 of
+    a 64-day one — which leaves room for two failed attempts and a person.
+    """
+    d = row.get("d") or {}
+    facts = d.get("facts") or {}
+    na, nb = facts.get("not_after"), facts.get("not_before")
+    if not na:
+        return {}
+    life = max(0, int(na) - int(nb or na))
+    base = int(na) - life // 3
+    ari = d.get("ari") or {}
+    if ari.get("pick") and ari.get("start"):
+        return {"at": int(ari["pick"]), "basis": "ari",
+                "window": (ari["start"], ari["end"]),
+                "explain": ari.get("explain", "")}
+    return {"at": base, "basis": "lifetime", "window": None, "explain": ""}
+
+
+def eligibility(row: dict, conns: list | None = None,
+                fresh: bool = False) -> dict:
+    """Can this certificate renew by itself? {"ok", "why", "route"}.
+
+    Asks the DNS providers (cached for minutes), so it is called for ONE
+    order on its own page and by the autopilot, never for the whole list.
+    """
+    from . import acmedns                                     # noqa: PLC0415
+    d = row["d"]
+    if row["ca"] == EXTERNAL:
+        return {"ok": False, "route": {}, "why":
+                "a provider signs this one by hand; there is nothing to "
+                "automate"}
+    if d.get("key_source") == "csr":
+        return {"ok": False, "route": {}, "why":
+                "it was signed from a pasted CSR, so EnvMap holds no key to "
+                "renew it with"}
+    recs = challenge_records(d.get("domains") or [])
+    r = acmedns.route(recs, conns, fresh=fresh)
+    if not r["ok"]:
+        return {"ok": False, "route": r, "why": acmedns.why_not(r)}
+    zones = sorted({f"{x['zone']} on “{x['conn_name']}”"
+                    for x in r["routes"].values()})
+    return {"ok": True, "route": r,
+            "why": "EnvMap holds a DNS token for " + ", ".join(zones)}
+
+
+def set_auto(oid: str, on: bool, who: str) -> dict:
+    """Turn renewing-by-itself on or off for one issued certificate.
+
+    On is refused unless `eligibility` says yes at this moment: the switch
+    must never read "on" for a certificate the autopilot cannot renew.
+    Turning it off clears a failure too — the person has taken it back.
+    """
+    row = _row(oid)
+    if not row:
+        raise CertError("that certificate is gone")
+    if on:
+        if row["status"] != "ready":
+            raise CertError("only an issued certificate can renew by itself")
+        if row["d"].get("replaced_by"):
+            raise CertError("this certificate has already been replaced — "
+                            "turn it on for the newer one")
+        ok = eligibility(row, fresh=True)
+        if not ok["ok"]:
+            raise CertError("renewal needs you: " + ok["why"])
+        _save(oid, auto={"on": True, "by": who, "at": int(time.time())})
+        _note(oid, f"set to renew by itself by {who} — {ok['why']}")
+        _radar_changed()
+        return ok
+    _save(oid, auto={"on": False, "by": who, "at": int(time.time())},
+          renewal={})
+    _note(oid, f"renewing by itself turned off by {who}")
+    _radar_changed()
+    return {"ok": True, "why": "", "route": {}}
+
+
+def _renewal_failed(oid: str, why: str, child: str = "") -> None:
+    row = _row(oid)
+    if not row:
+        return
+    ren = dict(row["d"].get("renewal") or {})
+    tries = int(ren.get("attempts") or 0)
+    ren.update({"state": "failed", "error": why[:500],
+                "failed_at": int(time.time()),
+                "next_try": int(time.time()) + RETRY_AFTER,
+                "child": child or ren.get("child", "")})
+    _save(oid, renewal=ren)
+    _note(oid, f"automatic renewal failed (attempt {tries}): {why[:200]}"
+               + ("" if tries < MAX_ATTEMPTS else
+                  " — no more automatic attempts; this needs a person"))
+    _audit("cert_auto_renew_failed", ", ".join(
+        row["d"].get("domains") or [row["name"]]), why)
+    _radar_changed()
+
+
+def start_renewal(oid: str, who: str = AUTOPILOT, user_id: str = "",
+                  same_key: bool = True) -> str:
+    """Open the renewal order and write its records. Returns the new order id.
+
+    The token is proved BEFORE the CA is asked for anything: a refused or
+    expired token then costs no order and no rate limit, and the failure
+    names the token rather than the CA.
+    """
+    row = _row(oid)
+    if not row:
+        raise CertError("that certificate is gone")
+    d = row["d"]
+    ok = eligibility(row, fresh=True)
+    ren = dict(d.get("renewal") or {})
+    ren["attempts"] = int(ren.get("attempts") or 0) + 1
+    if not ok["ok"]:
+        _save(oid, renewal=ren)
+        why = "renewal needs you: " + ok["why"]
+        _renewal_failed(oid, why)
+        raise CertError(why)
+    ren.update({"state": "renewing", "started": int(time.time()),
+                "child": "", "error": "", "by": who})
+    _save(oid, renewal=ren)
+    _note(oid, f"renewal started by {who}")
+    has_key = bool(d.get("key_pem"))
+    try:
+        child = _create_renewal(row, who, user_id, same_key, has_key)
+    except CertError as e:
+        _renewal_failed(oid, f"the CA would not open the renewal: {e}")
+        raise
+    ren["child"] = child
+    _save(oid, renewal=ren)
+    _note(child, f"renewal of the previous certificate, started by {who}")
+    _audit("cert_auto_renew_started",
+           ", ".join(d.get("domains") or [row["name"]]),
+           f"new order {child} by {who}"
+           + (" · linked with ARI" if _row(child)["d"].get("replaces") else ""))
+    publish_records(child, ok["route"])
+    return child
+
+
+def _create_renewal(row: dict, who: str, user_id: str, same_key: bool,
+                    has_key: bool) -> str:
+    d, oid = row["d"], row["id"]
+    return create(
+        user_id, d.get("domains") or [], ca=d.get("ca_key") or "le",
+        ca_url=row["ca"], email=d.get("email", ""),
+        key_source=("reuse" if (same_key and has_key) else "new"),
+        key_type=d.get("key_type") or "rsa2048", reuse_from=oid,
+        agreed=True, replaces=_ari_id_of(row),
+        extra={"renewal_of": oid,
+               "auto": {"on": True, "by": (d.get("auto") or {}).get("by", who),
+                        "at": int(time.time())},
+               "auto_dns": {"published": False, "refs": []}})
+
+
+def publish_records(child: str, route: dict | None = None) -> None:
+    """Write a renewal order's challenge records and set it going.
+
+    Restart-safe in both directions: the refs are saved after each record, so
+    a crash leaves a list of exactly what exists, and an order whose records
+    were all written but which never moved on is moved on by the next pass.
+    """
+    from . import acmedns                                     # noqa: PLC0415
+    row = _row(child)
+    if not row:
+        return
+    d = row["d"]
+    dns = dict(d.get("auto_dns") or {})
+    if dns.get("published"):
+        if row["status"] == "awaiting_dns":
+            proceed(child)
+            kick(child)
+        return
+    if route is None:
+        route = acmedns.route(challenge_records(d.get("domains") or []),
+                              fresh=True)
+    refs = list(dns.get("refs") or [])
+    try:
+        if not route.get("ok"):
+            raise CertError("renewal needs you: " + acmedns.why_not(route))
+        for group in records(row):
+            rt = route["routes"][group["record"]]
+            refs += acmedns.publish(rt, group["record"], group["txt"])
+            _save(child, auto_dns={"published": False, "refs": refs})
+    except Exception as e:                                    # noqa: BLE001
+        why = str(e)
+        if isinstance(e, acmedns.DNSAuthError):
+            why = (f"the DNS token was refused ({e}) — it may be revoked or "
+                   "expired. Nothing was sent to the CA for validation")
+        _save(child, auto_dns={"published": False, "refs": refs})
+        _fail(child, why)
+        settle(child)
+        return
+    _save(child, auto_dns={"published": True, "refs": refs})
+    _note(child, f"wrote {len(refs)} challenge record(s) through the DNS token")
+    proceed(child)
+    kick(child)
+
+
+_settle_lock = threading.Lock()
+
+
+def settle(oid: str) -> None:
+    """A renewal order reached an end: tidy its records, tell its parent.
+
+    Idempotent, and safe to call from the worker, a button and the autopilot
+    at once: the `settled` mark is written under a lock.
+    """
+    from . import acmedns                                     # noqa: PLC0415
+    with _settle_lock:
+        row = _row(oid)
+        if not row or row["status"] not in ("ready", "failed", "cancelled"):
+            return
+        d = row["d"]
+        parent = d.get("renewal_of") or ""
+        if not parent or d.get("settled"):
+            return
+        _save(oid, settled=int(time.time()))
+    dns = d.get("auto_dns") or {}
+    if dns.get("refs"):
+        problems = acmedns.withdraw(dns["refs"])
+        _note(oid, "challenge records removed" if not problems else
+              "some challenge records could not be removed: "
+              + "; ".join(problems)[:200])
+    prow = _row(parent)
+    if not prow:
+        return
+    names = ", ".join(d.get("domains") or [row["name"]])
+    if row["status"] == "ready":
+        auto_was = (prow["d"].get("auto") or {})
+        _save(parent, replaced_by=oid,
+              auto={**auto_was, "on": False} if auto_was else {},
+              renewal={"state": "done", "child": oid,
+                       "done_at": int(time.time())})
+        _note(parent, f"replaced by a renewed certificate ({oid})")
+        _radar_changed()
+        if auto_was.get("on") or dns:
+            _audit("cert_auto_renewed", names,
+                   f"{parent} replaced by {oid}, valid until "
+                   f"{_stamp(row['expires_at'])}")
+        return
+    if dns or (prow["d"].get("auto") or {}).get("on"):
+        _renewal_failed(parent, d.get("error")
+                        or "the renewal order was cancelled", oid)
+
+
+def autopilot_pass(now: float | None = None) -> dict:
+    """One look over every certificate. Returns what it did, for tests.
+
+    Order of work: finish what a restart left half-done, then ask the CA for
+    renewal info, then start what is due — capped at each step.
+    """
+    now = int(now or time.time())
+    did = {"settled": [], "published": [], "ari": [], "started": [],
+           "failed": []}
+    every = []
+    for r in db.q("SELECT * FROM certorders"):
+        row = dict(r)
+        row["d"] = _unpack(row.pop("data"))
+        every.append(row)
+    kids: dict = {}
+    for row in every:
+        d = row["d"]
+        if d.get("renewal_of"):
+            kids.setdefault(d["renewal_of"], []).append(row)
+            if (row["status"] in ("ready", "failed", "cancelled")
+                    and not d.get("settled")):
+                settle(row["id"])
+                did["settled"].append(row["id"])
+            elif (d.get("auto_dns") and row["status"] == "awaiting_dns"):
+                publish_records(row["id"])
+                did["published"].append(row["id"])
+    asked = started = 0
+    for row in every:
+        d = row["d"]
+        if (row["status"] != "ready" or row["ca"] == EXTERNAL
+                or d.get("replaced_by")):
+            continue
+        if asked < MAX_ARI and (d.get("ari") or {}).get("next_at", 0) <= now:
+            asked += 1
+            poll_ari(row["id"])
+            did["ari"].append(row["id"])
+            row = _row(row["id"]) or row
+            d = row["d"]
+        if not (d.get("auto") or {}).get("on"):
+            continue
+        ren = d.get("renewal") or {}
+        if ren.get("state") == "renewing":
+            live = [k for k in kids.get(row["id"], [])
+                    if k["status"] in OPEN or k["status"] == "ready"]
+            if live or ren.get("child") or now - int(
+                    ren.get("started") or 0) < STUCK:
+                if not ren.get("child") and live:
+                    _save(row["id"], renewal={**ren, "child": live[0]["id"]})
+                continue
+        if ren.get("state") == "failed":
+            if int(ren.get("attempts") or 0) >= MAX_ATTEMPTS:
+                continue
+            if now < int(ren.get("next_try") or 0):
+                continue
+        sched = schedule(row)
+        if not sched or now < sched["at"] or started >= MAX_STARTS:
+            continue
+        started += 1
+        try:
+            did["started"].append(start_renewal(row["id"]))
+        except CertError:
+            did["failed"].append(row["id"])       # recorded by start_renewal
+        except Exception as e:                                # noqa: BLE001
+            _renewal_failed(row["id"], f"internal error: {e}")
+            did["failed"].append(row["id"])
+    return did
+
+
+def retry_now(oid: str, who: str, user_id: str = "") -> str:
+    """A person deals with a failed automatic renewal by trying it again."""
+    row = _row(oid)
+    if not row:
+        raise CertError("that certificate is gone")
+    if not (row["d"].get("auto") or {}).get("on"):
+        raise CertError("this certificate is not set to renew by itself")
+    ren = dict(row["d"].get("renewal") or {})
+    ren["attempts"] = 0
+    _save(oid, renewal=ren)
+    return start_renewal(oid, who=who, user_id=user_id)
+
+
 # ── the worker ─────────────────────────────────────────────────
 def due() -> list[str]:
     return [r["id"] for r in db.q(
@@ -1836,12 +2461,23 @@ def start_worker() -> None:
     request. This is the whole reason the page can be closed: the browser is a
     view of the row, and this is what changes the row."""
     def loop():
+        # The autopilot rides the same thread on its own slow clock: no new
+        # thread, no new schedule to configure, and nothing to run at all on
+        # an install where no certificate is set to renew by itself beyond
+        # reading the table once every ten minutes.
+        next_auto = time.time() + AUTO_FIRST
         while True:
             try:
                 for oid in due():
                     advance(oid)
             except Exception:                                  # noqa: BLE001
                 pass          # a bad order is the page's problem, not the loop's
+            if time.time() >= next_auto:
+                next_auto = time.time() + AUTO_TICK
+                try:
+                    autopilot_pass()
+                except Exception:                              # noqa: BLE001
+                    pass
             time.sleep(TICK)
 
     threading.Thread(target=loop, name="acme-worker", daemon=True).start()

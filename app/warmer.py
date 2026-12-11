@@ -236,6 +236,10 @@ def _warm_clusters() -> None:
                     clusterview.part(full, name)
                 except Exception:                              # noqa: BLE001
                     pass                # one bad part must not end the pass
+            # The upgrade radar keeps its own lifetime (eolradar.FRESH); this
+            # only asks it to refresh behind, after the parts it reuses.
+            from . import eolradar
+            eolradar.peek(full)
 
 
 def _warm_user_pages() -> None:
@@ -319,6 +323,15 @@ def _sync_repos(wanted_only: bool = False) -> None:
                                  "detail": why[:200]}
 
 
+def _scan_hygiene() -> None:
+    """The repository hygiene check, on the repository cadence and straight
+    after the fetch, so it reads what was just pulled. Each checkout is
+    rescanned only when its HEAD or working copy moved (hygiene.fingerprint),
+    and every scan is capped, so an idle estate costs a few git reads."""
+    from . import hygiene
+    hygiene.scan_all()
+
+
 def repo_state(rgid: str) -> dict:
     """What the last automatic sync of this region did, for the page to show."""
     return dict(_repo_state.get(rgid) or {})
@@ -337,7 +350,7 @@ def pass_once(what: str = "all") -> None:
         if what in ("all", "pages"):
             steps += [_warm_conn_pages]
         if what in ("all", "repos"):
-            steps += [_sync_repos]
+            steps += [_sync_repos, _scan_hygiene]
         if what in ("all", "slow"):
             steps += [_trim_recordings]
         if what == "repos-soon":

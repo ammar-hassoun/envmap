@@ -48,8 +48,14 @@ TIMEOUT = 60
 HISTORY = 8            # turns of context sent back; enough to follow up
 
 # Never sent to a model, whatever asks for them.
-SECRET_FIELDS = ("token", "secret", "password", "client_secret", "kubeconfig",
-                 "kubeconfig_file", "sealing_cert", "totp_secret", "key_id")
+# Every field the store keeps write-only is one too (`store.WRITE_ONLY`): the
+# saved guest password of an ESXi host's VMs, a private key, an API key were
+# on that list and not on this one (6 December 2026 sweep), so the guard
+# below would have let them through.
+SECRET_FIELDS = tuple(dict.fromkeys(
+    ("token", "secret", "password", "client_secret", "kubeconfig",
+     "kubeconfig_file", "sealing_cert", "totp_secret", "key_id")
+    + ("private_key", "api_key", "guest_password")))
 
 PROVIDERS = {
     "anthropic": {

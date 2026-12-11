@@ -53,6 +53,21 @@
   function vmOf(side, id) {
     return S[side].vms.filter(function (v) { return v.id === id; })[0] || null;
   }
+  function label(h) { return h ? h.name + (h.addr ? ' · ' + h.addr : '') : ''; }
+
+  /* ── a VM's console (asked for on 30 November 2026: "from the same place
+     to see the console of that vm"): the same window the Hypervisors pages
+     open, never a second console. A button that cannot open says why, and
+     stays where it is (house rule). ───────────────────────────── */
+  function consoleLink(a, h, id, name, kind, no) {
+    a.href = '/virt/console?c=' + enc(h ? h.conn : '') + '&vm=' + enc(id) + '&node=' + enc(h ? h.node : '') +
+      '&kind=' + enc(kind || 'qemu') + '&name=' + enc(name);
+    a.dataset.console = (h ? h.conn : '') + '-' + id;
+    no = !h ? 'that host is not one you may see' : h.console || no || (!id ? 'the VM is not made yet' : '');
+    if (no) { a.setAttribute('aria-disabled', 'true'); a.title = cap(no); }
+    else { a.setAttribute('aria-disabled', 'false'); a.title = 'The screen of ' + name + ' on ' + label(h) + ', in its own window'; }
+    return a;
+  }
 
   /* ── the two lists ────────────────────────────────────────── */
   function empty(ul, text, cls) {
@@ -91,7 +106,7 @@
     s.vms.forEach(function (v) { if (v.arriving) listed[v.arriving] = true; });
     Object.keys(jobs).forEach(function (k) {
       var j = jobs[k];
-      if (ended(j) || j.to.key !== s.host.key || listed[k]) return;
+      if (ended(j) || j.to.key !== s.host.key || listed[k] || j.mode === 'storage') return;
       var g = el('li', 'mg-vm mg-ghost');
       g.setAttribute('role', 'presentation');
       g.appendChild(el('span', 'mg-dot'));
@@ -100,6 +115,14 @@
       m.appendChild(el('span', 'mg-meta', 'arriving from ' + j.from.name));
       g.appendChild(m);
       g.appendChild(el('span', 'mg-tag run', LABEL[j.state] || j.state));
+      // the new VM's console, in the same place as every row's (house rule);
+      // the new VM is started at the end of preparing, when its receiver waits
+      var gc = consoleLink(el('a', 'mg-con', '▣'), s.host, j.new_vm, j.name, 'qemu',
+        j.mode === 'off' ? 'a VM that is powered off has no screen' :
+        j.mode === 'cluster' ? 'it runs on ' + j.from.name + ' until Proxmox switches it over: its console is there' :
+        ['starting', 'preparing'].indexOf(j.state) !== -1 ? 'the new VM is started when the copy begins' : '');
+      gc.setAttribute('aria-label', 'The console of ' + j.name + ' arriving here');
+      g.appendChild(gc);
       ul.appendChild(g);
     });
     var q = s.find.trim().toLowerCase();
@@ -132,6 +155,10 @@
       else if (v.off && !v.why) li.appendChild(el('span', 'mg-tag', 'powered off'));
       else if (!v.live) li.appendChild(el('span', 'mg-tag', v.off ? 'cannot move' : 'not running'));
       else if (v.why) li.appendChild(el('span', 'mg-tag', 'cannot move'));
+      var con = consoleLink(el('a', 'mg-con', '▣'), s.host, v.id, v.name, v.kind,
+        v.live ? '' : 'the VM is not running');
+      con.setAttribute('aria-label', 'The console of ' + v.name);
+      li.appendChild(con);
       ul.appendChild(li);
     });
     ul.scrollTop = scroll;
@@ -186,13 +213,14 @@
   /* ── the arrows ───────────────────────────────────────────── */
   function why(dir) {
     var from = dir === 'ab' ? 'a' : 'b', to = other(from);
-    if (!ready) return root.dataset.engineWhy || 'EnvMap Move is not ready on this installation';
+    // two nodes of one Proxmox cluster, or one node and another of its storages, are
+    // moved by Proxmox itself: EnvMap's engine is not used
+    var inCluster = S[from].host && S[to].host && S[from].host.flavor === 'proxmox' && S[from].host.conn === S[to].host.conn;
+    if (!ready && !inCluster) return root.dataset.engineWhy || 'EnvMap Move is not ready on this installation';
     if (!S[from].host) return 'choose a host on the ' + sideName(from);
     if (!sel || sel.side !== from) return 'select a VM on the ' + sideName(from);
     if (!S[to].host) return 'choose the host on the ' + sideName(to) + ', where the VM goes';
-    if (S[from].host.key === S[to].host.key ||
-        (S[from].host.flavor === 'esxi' && S[from].host.conn === S[to].host.conn))
-      return 'both sides show the same host';
+    // the same host on both sides is a move to another of its storages (D7): the check says which
     if (S[from].host.why) return S[from].host.name + ': ' + S[from].host.why;
     if (S[to].host.why) return S[to].host.name + ': ' + S[to].host.why;
     if (busy) return 'a check is running';
@@ -333,16 +361,27 @@
       return { label: s.name + (s.free_gib !== null && s.free_gib !== undefined ? ' · ' + s.free_gib + ' GiB free' : ''),
         value: s.name };
     });
-    field(form, (r.flavors.dst === 'proxmox' ? 'Storage for the disks' : 'Datastore') + ' (' + r.disks_gib + ' GiB of disks)',
-      select('storage', st, r.chosen.storage, st.length ? '' : '— none —'),
-      needs.storage ? cap(needs.storage) : '', needs.storage ? 'err' : '');
-    if (r.flavors.dst === 'proxmox') {
+    var inCluster = r.kind === 'cluster', onNode = r.kind === 'storage', sameHost = r.kind === 'same-host';
+    if (!inCluster || r.local) {
+      field(form, (inCluster ? 'Storage for its disks on the new node' : onNode ? 'Storage to move its disks to, on the same node'
+        : sameHost ? 'Another datastore of the same host' : r.flavors.dst === 'proxmox' ? 'Storage for the disks' : 'Datastore') +
+        ' (' + r.disks_gib + ' GiB of disks' + (inCluster ? ' on the old node’s own storage' : '') + ')',
+        select('storage', st, r.chosen.storage, st.length ? '' : '— none —'),
+        needs.storage ? cap(needs.storage) : '', needs.storage ? 'err' : '');
+    }
+    if (r.flavors.dst === 'proxmox' && !inCluster && !onNode) {
       field(form, r.power === 'stopped' ? 'Helper’s CD on' : 'Receiver CD on', select('iso_storage', (r.iso_storages || []).map(function (n) {
         return { label: n, value: n }; }), r.chosen.iso_storage));
     }
     // each card's network on the other host
     var nets = (r.networks || []).map(function (n) { return { label: n, value: n }; });
     (r.cards || []).forEach(function (c) {
+      if (inCluster || onNode) {
+        // Proxmox keeps a VM's cards as they are: nothing to choose
+        form.appendChild(el('p', 'hint mg-kept', 'Card ' + (c.i + 1) + ' (' + c.mac + ') stays on ' + (c.now || 'no network') +
+          (c.vlan ? ', VLAN ' + c.vlan : '') + (onNode ? ': only its disks move.' : ': Proxmox keeps a VM’s cards as they are.')));
+        return;
+      }
       var asked = (needs.nets || []).indexOf(c.i) !== -1;
       var d = field(form, 'Network for card ' + (c.i + 1) + ' (' + c.mac + ', now on ' + (c.now || 'no network') + ')',
         select('net' + c.i, nets, c.network, '— choose —'),
@@ -405,8 +444,9 @@
     $('[data-panel-full]').href = '/virt/move?c=' + enc(pend.from.conn) + '&vm=' + enc(pend.vm) + '&node=' + enc(pend.from.node);
     // when it cannot go there as it is, "Move it now" takes the way that still lands it there
     lastWays = r.ways || null;
-    panelSay(lastWays && (lastWays.mask || lastWays.off)
+    panelSay(lastWays && (lastWays.mask || lastWays.balloon || lastWays.off)
       ? (lastWays.mask ? 'Move it now restarts it once with the processor features both hosts share, then moves it while it runs.'
+        : lastWays.balloon ? 'Move it now restarts it once without its memory balloon, then moves it while it runs.'
         : 'Move it now shuts it down cleanly, then moves it powered off.') : '', '');
     panel.hidden = false;
     if (panel.scrollIntoView) panel.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
@@ -433,7 +473,7 @@
       r0.appendChild(sb);
       box.appendChild(r0);
     });
-    if (!(ways.off || ways.mask || (ways.instead || []).length)) { box.hidden = !(ways.ssh || []).length; return; }
+    if (!(ways.off || ways.off_by_hand || ways.mask || ways.balloon || (ways.instead || []).length)) { box.hidden = !(ways.ssh || []).length; return; }
     var toSide = other(pend.fromSide), dir = pend.fromSide === 'a' ? 'ab' : 'ba';
     var inst = (ways.instead || []).filter(function (h) { return hostByConn(h.conn); });
     if (ways.mask) {
@@ -443,11 +483,23 @@
       var rm = el('div', 'mg-ways-b');
       var mb = el('button', 'btn', 'Restart it once, then move it');
       mb.type = 'button';
-      mb.addEventListener('click', function () { maskThenMove(); });
+      mb.addEventListener('click', function () { restartThenMove('mask'); });
       rm.appendChild(mb);
       box.appendChild(rm);
     }
-    box.appendChild(el('p', '', inst.length
+    if (ways.balloon) {
+      box.appendChild(el('p', '', 'Keep it running: EnvMap switches Proxmox\'s balloon device off for it and restarts ' +
+        'it once, so the move never has to take the balloon down. It is down for about a minute, then it moves ' +
+        'while it runs. Memory ballooning stays off for it until the device is switched on again.'));
+      var rb = el('div', 'mg-ways-b');
+      var bb = el('button', 'btn', 'Restart it once without the balloon, then move it');
+      bb.type = 'button';
+      bb.addEventListener('click', function () { restartThenMove('balloon'); });
+      rb.appendChild(bb);
+      box.appendChild(rb);
+    }
+    // other hosts are a way only when the processor was the reason (an ESXi to Proxmox hold has none)
+    if (Array.isArray(ways.instead)) box.appendChild(el('p', '', inst.length
       ? 'Or with no restart at all: move it to a host whose processor offers everything it uses.'
       : 'No other host you may move to has a processor that offers everything it uses.'));
     if (inst.length) {
@@ -465,9 +517,12 @@
       });
       box.appendChild(row);
     }
+    // its host cannot shut it down: the person does, and the arrow then moves it powered off
+    if (ways.off_by_hand && !ways.off) box.appendChild(el('p', '', ways.off_by_hand));
     if (ways.off) {
-      box.appendChild(el('p', '', 'Or move it to ' + pend.to.name + ' powered off: EnvMap shuts its system down cleanly ' +
-        'through VMware Tools, waits until it is off, then copies its disks and reads every byte back. Its services ' +
+      box.appendChild(el('p', '', (ways.mask || ways.balloon || Array.isArray(ways.instead) ? 'Or move' : 'Move') +
+        ' it to ' + pend.to.name + ' powered off: EnvMap shuts its system down cleanly ' +
+        'through ' + (pend.from.flavor === 'proxmox' ? 'Proxmox' : 'VMware Tools') + ', waits until it is off, then copies its disks and reads every byte back. Its services ' +
         'are down until you start it on ' + pend.to.name + '; it is not started for you.'));
       var row2 = el('div', 'mg-ways-b');
       var off = el('button', 'btn', 'Shut it down, then move it powered off');
@@ -494,19 +549,30 @@
     panelSay('SSH is on for ' + h.name + '. Checking again…', 'ok');
     send(values(), false);
   }
-  async function maskThenMove() {
+  // the two ways that restart a VM once so it can move while it runs: the
+  // processor mask (ESXi) and the balloon switched off (Proxmox)
+  var RESTART = {
+    mask: { url: '/virt/migrate/cpumask', first: 'Writing the processor mask…',
+      ask: function (m) { return 'Restart ' + m.name + ' once now?\n\nIt is shut down cleanly and powered on again ' +
+        'with only the processor features ' + m.from.name + ' and ' + m.to.name + ' share. It is down for about a ' +
+        'minute. Then it moves to ' + m.to.name + ' while it runs. If it does not shut down within 10 minutes ' +
+        'nothing is forced, and if ESXi will not start it this way it is started as it was.'; } },
+    balloon: { url: '/virt/migrate/balloon', first: 'Switching the balloon device off…',
+      ask: function (m) { return 'Restart ' + m.name + ' once now?\n\nIts balloon device is switched off in ' +
+        'Proxmox, it is shut down cleanly and started again without it. It is down for about a minute. Then it ' +
+        'moves to ' + m.to.name + ' while it runs. If it does not shut down within 10 minutes nothing is forced, ' +
+        'and if Proxmox will not start it this way it is started as it was.'; } }
+  };
+  async function restartThenMove(kind) {
     if (!pend || busy) return;
-    var m = pend, keep = values();
-    if (!window.confirm('Restart ' + m.name + ' once now?\n\nIt is shut down cleanly and powered on again with only ' +
-      'the processor features ' + m.from.name + ' and ' + m.to.name + ' share. It is down for about a minute. Then it ' +
-      'moves to ' + m.to.name + ' while it runs. If it does not shut down within 10 minutes nothing is forced, and ' +
-      'if ESXi will not start it this way it is started as it was.')) return;
+    var m = pend, keep = values(), how = RESTART[kind];
+    if (!window.confirm(how.ask(m))) return;
     busy = true;
     paintArrows();
     waysOn(false);
     $('[data-panel-go]').disabled = true;
-    panelSay('Writing the processor mask…', 'run');
-    var r = await post('/virt/migrate/cpumask', { c: m.from.conn, vm: m.vm, node: m.from.node, to: m.to.conn,
+    panelSay(how.first, 'run');
+    var r = await post(how.url, { c: m.from.conn, vm: m.vm, node: m.from.node, to: m.to.conn,
       dst_node: m.to.node, confirm: keep.confirm || '' });
     if (!r.ok) {
       busy = false; paintArrows(); waysOn(true); $('[data-panel-go]').disabled = false;
@@ -516,7 +582,7 @@
     var id = r.job.id, st = r.job;
     while (['done', 'undone', 'failed'].indexOf(st.state) === -1) {
       await new Promise(function (ok) { setTimeout(ok, 4000); });
-      var s = await getJSON('/virt/migrate/cpumask?id=' + enc(id));
+      var s = await getJSON(how.url + '?id=' + enc(id));
       if (s.ok) st = s.job;
       panelSay(cap(st.say || '') + '… ' + Math.round(Date.now() / 1000 - st.t0) + ' s', 'run');
     }
@@ -528,13 +594,16 @@
     return send(keep, false);
   }
   var SHUT_WAIT = 600;     // seconds a clean shutdown may take; it is never forced
+  var ASK_INSIDE_AFTER = 45; // then a Proxmox VM's own system is asked (F126; moveside.Pve.ASK_INSIDE_AFTER)
   function waysOn(on) {
     $$('button', $('[data-panel-ways]')).forEach(function (b) { b.disabled = !on; });
   }
   async function shutThenMove() {
     if (!pend || busy) return;
     var m = pend, keep = values();
-    if (!window.confirm('Shut down ' + m.name + ' on ' + m.from.name + ' now?\n\nIts system is shut down cleanly ' +
+    if (!window.confirm('Shut down ' + m.name + ' on ' + m.from.name + ' now?\n\n' +
+      (lastWays && lastWays.bootprep && m.to.flavor === 'esxi' ? 'First VMware\u2019s disk driver is added to its ' +
+        'start-up image, so it starts on ' + m.to.name + '. Then its' : 'Its') + ' system is shut down cleanly ' +
       'and its services stop. Once it is off, it is copied to ' + m.to.name + ' and not started: you start it there ' +
       'when the copy is confirmed. If it does not shut down within ' + (SHUT_WAIT / 60) + ' minutes, nothing is forced ' +
       'and it is not moved.')) return;
@@ -542,6 +611,21 @@
     paintArrows();
     waysOn(false);
     $('[data-panel-go]').disabled = true;
+    if (lastWays && lastWays.bootprep && m.to.flavor === 'esxi') {
+      // F115: its start-up image gets VMware's disk driver while it still runs
+      panelSay('Adding VMware\u2019s disk driver to the start-up image of ' + m.name + '…', 'run');
+      var bp = await post('/virt/migrate/bootprep', { c: m.from.conn, vm: m.vm, node: m.from.node, to: m.to.conn,
+        dst_node: m.to.node, confirm: keep.confirm || '' });
+      if (!bp.ok) {
+        busy = false;
+        paintArrows();
+        waysOn(true);
+        panelSay('✕ It was not shut down: ' + cap(bp.error || 'its start-up image could not be given the driver') +
+          '. Nothing changed.', 'err');
+        return;
+      }
+      keep.disk_bus = 'pvscsi';
+    }
     panelSay('Asking ' + m.name + ' to shut down…', 'run');
     var r = await post('/virt/act', { action: 'vm.shutdown', c: m.from.conn, vm: m.vm, node: m.from.node,
       kind: 'qemu', confirm: keep.confirm || '' });
@@ -552,13 +636,20 @@
       panelSay('✕ It was not shut down: ' + cap(r.error || 'the host refused') + '. Nothing changed.', 'err');
       return;
     }
-    var t0 = Date.now();
+    var t0 = Date.now(), inside = '';
     while ((Date.now() - t0) / 1000 < SHUT_WAIT) {
       await new Promise(function (ok) { setTimeout(ok, 5000); });
       if (pend !== m || panel.hidden) { busy = false; paintArrows(); return; }    // the box was closed meanwhile
       var s = await post('/virt/migrate/go', { c: m.from.conn, vm: m.vm, node: m.from.node, to: m.to.conn,
         dst_node: m.to.node, ask: true });
-      panelSay('Shutting down ' + m.name + '… ' + Math.round((Date.now() - t0) / 1000) + ' s', 'run');
+      if (!inside && m.from.flavor === 'proxmox' && (Date.now() - t0) / 1000 > ASK_INSIDE_AFTER &&
+          !(s.ok && s.power === 'stopped')) {
+        // F126: a system without D-Bus ignores Proxmox's request; its own systemd is asked once
+        var pi = await post('/virt/migrate/poweroff', { c: m.from.conn, vm: m.vm, node: m.from.node,
+          confirm: keep.confirm || '' });
+        inside = pi.ok && pi.asked ? ' (it did not act on Proxmox\u2019s request: the system itself was asked)' : ' ';
+      }
+      panelSay('Shutting down ' + m.name + '… ' + Math.round((Date.now() - t0) / 1000) + ' s' + inside.trimEnd(), 'run');
       if (s.ok && s.power === 'stopped') {
         busy = false;
         m.off = true;
@@ -600,6 +691,15 @@
   }
   function progress(j) {
     var g = j.progress || {};
+    if (j.mode === 'cluster' && j.state === 'copying') {
+      // Proxmox says how far it is: the disks first, then the memory, then the switch
+      if (g.step === 'switched') return 92;
+      if (g.step === 'memory' && g.mem_total) return 74 + 18 * Math.min(1, (+g.mem_done || 0) / g.mem_total);
+      if (g.total) return 14 + 58 * Math.min(1, (+g.done || 0) / g.total);
+    }
+    if (j.mode === 'storage' && j.state === 'copying' && g.total) {
+      return 14 + 78 * Math.min(1, (+g.done || 0) / g.total);
+    }
     if (j.mode === 'off' && j.state === 'copying' && g.total) {
       // a powered-off move says how far it is: every byte is read once on the old host and once more on the new
       return 14 + 78 * Math.min(1, ((+g.done || 0) + (+g.checked || 0)) / (2 * g.total));
@@ -617,6 +717,30 @@
     return (s >= 3600 ? Math.floor(s / 3600) + 'h ' : '') + (s >= 60 ? Math.floor(s % 3600 / 60) + 'm ' : '') + (s % 60) + 's';
   }
   function story(j) {
+    if (j.mode === 'storage') {
+      var d = j.progress || {};
+      if (j.state === 'done') return '✓ Moved by Proxmox’s own disk move: its disks are on the new storage. It ' +
+        (j.online ? 'ran all along' : 'was not started') + ', and kept its id and settings.' + (j.why ? ' ' + cap(j.why) : '');
+      if (j.state === 'undone') return '↺ Not moved: its disks stay where they were. ' + cap(j.why || j.last || '');
+      if (j.state === 'failed') return '✕ Not every disk moved; each is whole where it is. ' + cap(j.why || j.last || '');
+      if (j.state === 'copying' && d.total) return 'Proxmox moves its disks' + (j.online ? ' while it runs' : '') + ' · ' +
+        size(d.done) + ' of ' + size(d.total) + (d.vols > 1 ? ' · ' + (d.vols_done || 0) + ' of ' + d.vols + ' disks' : '');
+      return j.last || '';
+    }
+    if (j.mode === 'cluster') {
+      var c = j.progress || {};
+      if (j.state === 'done') return '✓ Moved by Proxmox’s own migration: it ' + (j.online ? 'runs' : 'is') + ' on ' + j.to.name +
+        (j.online && c.downtime_ms !== undefined && c.downtime_ms !== null ? ', paused ' + c.downtime_ms + ' ms at the switch' : '') +
+        '. It kept its id and settings, and nothing of it is left on ' + j.from.name + '.' + (j.why ? ' ' + cap(j.why) : '');
+      if (j.state === 'undone') return '↺ Not moved: it carries on on ' + j.from.name + ', as it was. ' + cap(j.why || j.last || '');
+      if (j.state === 'failed') return '✕ Not moved; nothing changed for the VM. ' + cap(j.why || j.last || '');
+      if (j.state === 'copying') {
+        if (c.step === 'switched') return 'Proxmox is switching it over to ' + j.to.name + '.';
+        if (c.step === 'memory' && c.mem_total) return 'Proxmox copies its memory while it runs · ' + size(c.mem_done) + ' of ' + size(c.mem_total);
+        if (c.total) return 'Proxmox copies its disks' + (j.online ? ' while it runs' : '') + ' · ' + size(c.done) + ' of ' + size(c.total);
+      }
+      return j.last || '';
+    }
     if (j.mode === 'off') {
       var g = j.progress || {};
       if (j.state === 'done') return '✓ Moved: it is on ' + j.to.name + ', powered off as it was. Every byte was read back from the new storage. The old VM is kept on ' + j.from.name + ', renamed, until you delete it.';
@@ -655,9 +779,13 @@
         top.appendChild(el('span', 'hint mg-track-time'));
         var sp = el('span'); sp.style.flex = '1'; top.appendChild(sp);
         var stop = el('button', 'mg-link mg-stop', 'Stop'); stop.type = 'button';
-        stop.title = 'Stop this move. It is undone: the VM was not changed.';
         stop.addEventListener('click', async function () {
-          if (!window.confirm('Stop moving ' + jobs[k].name + '? The move is undone: the helpers and the new VM are removed, and the VM stays as it is.')) return;
+          var late = jobs[k].mode === 'cluster' && ['memory', 'switched'].indexOf((jobs[k].progress || {}).step) !== -1;
+          if (!window.confirm('Stop moving ' + jobs[k].name + '? ' + (late
+            ? 'Proxmox is past the point where it can be stopped safely, so it is not stopped. Stop only ends EnvMap’s watch if Proxmox stops answering.'
+            : jobs[k].mode === 'cluster' ? 'Proxmox stops the migration, and the VM carries on where it is.'
+            : jobs[k].mode === 'storage' ? 'Proxmox stops moving the disk it is on, which stays where it was, whole. A disk already moved stays on the new storage.'
+            : 'The move is undone: the helpers and the new VM are removed, and the VM stays as it is.'))) return;
           stop.disabled = true;
           var r = await post('/virt/moves/decide', { id: k, what: 'stop' });
           stop.disabled = false;
@@ -665,6 +793,7 @@
           else tick();
         });
         top.appendChild(stop);
+        top.appendChild(el('a', 'mg-link mg-con-link', 'Console'));
         var a = el('a', 'mg-link', 'Details'); a.href = '/virt/moves/job?id=' + enc(k); top.appendChild(a);
         var x = el('button', 'mg-x', '×'); x.type = 'button'; x.title = 'Take this off the page';
         x.setAttribute('aria-label', 'Take this move off the page');
@@ -695,12 +824,30 @@
       t.dataset.tone = tone(j.state);
       $('.mg-track-name', t).textContent = j.name;
       var st = $('.mv-state', t);
-      st.textContent = j.mode === 'off' && j.state === 'copying' ? 'copying disks' : (LABEL[j.state] || j.state);
+      st.textContent = j.mode === 'off' && j.state === 'copying' ? 'copying disks' :
+        j.mode === 'cluster' && j.state === 'copying' ? ({ memory: 'copying memory', switched: 'switching over' }[(j.progress || {}).step] || 'copying disks') :
+        j.mode === 'storage' && j.state === 'copying' ? 'moving disks' :
+        (LABEL[j.state] || j.state);
       st.dataset.tone = tone(j.state);
-      $('.mg-stop', t).hidden = !(j.mode === 'off' && ['starting', 'preparing', 'copying'].indexOf(j.state) !== -1);
+      var stopper = $('.mg-stop', t);
+      stopper.hidden = !((j.mode === 'off' || j.mode === 'cluster' || j.mode === 'storage') && ['starting', 'preparing', 'copying'].indexOf(j.state) !== -1);
+      stopper.title = j.mode === 'cluster' && ['memory', 'switched'].indexOf((j.progress || {}).step) !== -1
+        ? 'Proxmox is past the point where it can be stopped safely. Stop only ends EnvMap’s watch if Proxmox stops answering.'
+        : j.mode === 'cluster' ? 'Stop this move. Proxmox stops the migration and the VM carries on where it is.'
+        : j.mode === 'storage' ? 'Stop this move. Proxmox stops moving the disk it is on, which stays where it was.'
+        : 'Stop this move. It is undone: the VM was not changed.';
       $('.mg-track-time', t).textContent = took(j);
       $('.mg-from', t).textContent = j.from.name;
       $('.mg-to', t).textContent = j.to.name;
+      $('.mg-from', t).title = label(byKey[j.from.key]) || j.from.name;
+      $('.mg-to', t).title = label(byKey[j.to.key]) || j.to.name;
+      // the console of the VM the system is on: the one it leaves while it
+      // copies, the new one from the freeze (its receiver, then the system:
+      // what to look at before deciding on a move that waits for you), and
+      // the old one again once the move is undone
+      var onNew = j.mode === 'storage' ? false : j.mode === 'cluster' ? j.state === 'done' : ['frozen', 'stuck', 'finishing', 'done'].indexOf(j.state) !== -1;
+      consoleLink($('.mg-con-link', t), byKey[onNew ? j.to.key : j.from.key], onNew ? j.new_vm : j.vm, j.name, 'qemu',
+        j.mode === 'off' ? 'a VM that is powered off has no screen' : '');
       $('.mg-chip-name', t).textContent = j.name;
       $('.mg-x', t).hidden = !ended(j);
       var last = $('.mg-last', t);
@@ -748,10 +895,12 @@
     $('[data-reload]', b).addEventListener('click', function () { load(side, true); });
     $('[data-find]', b).addEventListener('input', function (e) { S[side].find = e.target.value; paintList(side); });
     ul.addEventListener('click', function (e) {
+      if (e.target.closest('a[data-console]')) return;    // a console button is not a choice of VM
       var li = e.target.closest('.mg-vm[role=option]');
       if (li && li.getAttribute('aria-disabled') !== 'true') pick(side, li.dataset.id);
     });
     ul.addEventListener('keydown', function (e) {
+      if (e.target.closest('a[data-console]')) return;    // Enter on a console button opens it
       var li = e.target.closest('.mg-vm[role=option]');
       if (!li) return;
       if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(side, li.dataset.id); return; }
@@ -762,6 +911,14 @@
       if (next) next.focus();
     });
   });
+  // a console opens in its own window, sized for a screen, as on the Hypervisors pages
+  document.addEventListener('click', function (e) {
+    var a = e.target.closest('a[data-console]');
+    if (!a) return;
+    e.preventDefault();
+    if (a.getAttribute('aria-disabled') === 'true') return;
+    window.open(a.href, 'console-' + (a.dataset.console || ''), 'popup=yes,width=1100,height=780');
+  });
   $$('[data-go]', root).forEach(function (b) {
     b.addEventListener('click', function () { start(b.dataset.go, false); });
   });
@@ -771,7 +928,8 @@
   $('[data-panel-close]').addEventListener('click', function () { closePanel(); paintArrows(); });
   $('[data-panel-go]').addEventListener('click', function () {
     // a way out the check found is taken by the same button: the move still lands where it was asked to
-    if (lastWays && lastWays.mask) return maskThenMove();
+    if (lastWays && lastWays.mask) return restartThenMove('mask');
+    if (lastWays && lastWays.balloon) return restartThenMove('balloon');
     if (lastWays && lastWays.off) return shutThenMove();
     send(values(), false);
   });

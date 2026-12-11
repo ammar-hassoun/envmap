@@ -326,10 +326,14 @@ def test_figures() -> None:
           and "pair[0].rotation.set(-ang, 0, out || 0); pair[1].rotation.x = -bend;" in src
           and "m.lean.position.set(f.figs[o], f.figs[o + 1] + k, f.figs[o + 2]); m.lean.rotation.set(f.figs[o + 4], f.figs[o + 3], 0); m.pose(f.figs, o);" in src)
     kits = re.findall(r"kit: '(\w+)'", view[view.index("var HEROES = ["):view.index("var RIDES = [")])
+    # Since 0.7.86 the eight are robots (asked for on 25 November 2026): one white
+    # shell for all, the role told by its colours, read from the view's table, and
+    # by what it wears. A robot has no skin or hair, so those two are not read.
     check("who the eight are, their colours and what they wear are the view's table, read and never kept; each has a look of its own",
           len(kits) == 8 and len(set(kits)) == 8 and "HEROES" not in src and "skin: [" not in src
-          and all(f"kit === '{k}') {{" in src for k in kits[:-1]) and f"'{kits[-1]}'" in src
-          and "col(L.skin" in src and "col(L.top)" in src and "col(L.legs)" in src and "col(L.shoes" in src and "col(L.hair" in src)
+          and all(f"kit === '{k}') {{" in src for k in kits)
+          and "gloss(L.top" in src and "gloss(L.legs" in src and "col(L.shoes" in src and "L.arm || L.top" in src
+          and "L.skin" not in src and "L.hair" not in src)
     body = view[view.index("  function person(x, y, z, yaw, t, o) {"):view.index("  /* The head: it nods on the neck")]
     moves = view[view.index("function emote(J, i, u, t)"):view.index("function joints(o, t)")]
     check("each role's own move is still worked out by the view and still plays when it is chosen: the pose goes to the figure, and what the move adds is drawn after it",

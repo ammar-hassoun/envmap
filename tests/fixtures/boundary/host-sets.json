@@ -1,0 +1,15 @@
+{
+  "status_code": 200,
+  "items": [
+    {
+      "id": "hsst_appset001",
+      "host_catalog_id": "hcst_shopcat01",
+      "scope": {"id": "p_shop0001", "type": "project", "name": "shop-prod", "parent_scope_id": "o_acme00001"},
+      "name": "app servers",
+      "type": "static",
+      "version": 2,
+      "host_ids": ["hst_app0000001", "hst_app0000002"],
+      "authorized_actions": ["read", "update", "delete", "add-hosts", "set-hosts", "remove-hosts"]
+    }
+  ]
+}

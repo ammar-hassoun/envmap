@@ -31,6 +31,7 @@ package main
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -43,6 +44,41 @@ import (
 func kvmGuest() bool {
 	b, _ := os.ReadFile("/sys/devices/system/clocksource/clocksource0/available_clocksource")
 	return strings.Contains(string(b), "kvm-clock")
+}
+
+// kvmLeft reports whether this kernel's KVM clock registration already
+// returns at once: a move off KVM made it so (kvmFix), and nothing puts it
+// back until the system restarts (platform.go, kvmClockFix). An error means
+// it could not be looked at.
+func kvmLeft() (bool, error) {
+	syms, _, err := allSymbols()
+	if err != nil {
+		return false, err
+	}
+	k, err := openKernel(syms)
+	if err != nil {
+		return false, err
+	}
+	defer k.close()
+	seen := 0
+	for _, n := range []string{"kvm_register_clock", "kvm_restore_sched_clock_state", "kvm_setup_secondary_clock"} {
+		s, ok := syms[n]
+		if !ok || s.module != "" {
+			continue
+		}
+		b := make([]byte, 8)
+		if err := k.read(s.addr, b); err != nil {
+			return false, err
+		}
+		if stubbedEntry(b) {
+			return true, nil
+		}
+		seen++
+	}
+	if seen == 0 {
+		return false, errors.New("this kernel names none of KVM's clock registration routines")
+	}
+	return false, nil
 }
 
 // symbolsAll is every address of every symbol name (some static functions
@@ -129,7 +165,7 @@ func kvmFix(putPA func(string, uint64, []byte)) (notes []string, clocks []pvEntr
 			notes = append(notes, "kvm: "+name+": "+err.Error())
 			return
 		}
-		putPA("kvm", pa, []byte{0x31, 0xc0, 0xc3}) // xor %eax,%eax ; ret
+		putPA("kvm", pa, kvmStub) // xor %eax,%eax ; ret
 		stubbed = append(stubbed, name)
 	}
 	jump := func(name string, to uint64) {

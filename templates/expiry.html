@@ -139,6 +139,14 @@
   .ex-meta { font-size:11.5px; color:var(--muted); margin-top:2px;
     overflow-wrap:anywhere; }
   .ex-note { font-size:11px; color:var(--warn-ink); margin-top:2px; }
+  .ex-watch { font-size:11px; color:var(--danger-ink); margin-top:2px;
+    overflow-wrap:anywhere; }
+  .ex-watchcard { border-color:var(--danger-line); margin:12px 0; }
+  .ex-watchcard .card-b { display:flex; gap:10px; align-items:center;
+    flex-wrap:wrap; font-size:12.5px; }
+  .ex-watchcard b { color:var(--danger-ink); }
+  .ex-watchcard .sub { margin:0; font-size:12px; }
+  .ex-issuer { max-width:100%; }
   .ex-ev { font-size:10.5px; color:var(--muted); margin-top:3px;
     display:flex; flex-wrap:wrap; gap:4px 10px; }
   .ex-ev-i { white-space:nowrap; }
@@ -412,6 +420,8 @@
 </div>
 {% endif %}
 
+{% include "_eol_summary.html" %}
+
 {{ bits.tabbar(tabs) }}
 
 <form method="get" action="/expiry" class="card" style="margin-bottom:6px;">
@@ -425,6 +435,8 @@
     {% if f_project and not facets.projects %}<input type="hidden" name="project" value="{{ f_project }}">{% endif %}
     {% if f_cluster and not facets.clusters %}<input type="hidden" name="cluster" value="{{ f_cluster }}">{% endif %}
     {% if f_region and not facets.regions %}<input type="hidden" name="region" value="{{ f_region }}">{% endif %}
+    {% if f_issuer and not facets.issuers %}<input type="hidden" name="issuer" value="{{ f_issuer }}">{% endif %}
+    {% if f_watch %}<input type="hidden" name="watch" value="1">{% endif %}
     <input type="search" name="q" value="{{ q }}"
            placeholder="filter by name, cluster, namespace or vendor…">
     <select name="horizon">
@@ -474,6 +486,18 @@
       {% endfor %}
     </select>
     {% endif %}
+    {#- WHO SIGNED IT. Asked for after a CA left the business: "which of
+        mine came from them" cannot be answered from a list sorted by date.
+        Same rule as the three above — only issuers present, with counts. -#}
+    {% if facets.issuers %}
+    <select name="issuer" class="ex-issuer">
+      <option value="">every issuer</option>
+      {% for o in facets.issuers %}
+      <option value="{{ o.value }}" {% if o.value == f_issuer %}selected{% endif %}
+        >{{ o.label|truncate(40) }} · {{ o.n }}</option>
+      {% endfor %}
+    </select>
+    {% endif %}
     <button class="btn-ghost tbtn" type="submit">Apply</button>
     {% if chips %}
     <a class="btn btn-ghost tbtn" href="/expiry{% if tab != 'all' %}?tab={{ tab }}{% endif %}">Clear all</a>
@@ -495,6 +519,21 @@
 </form>
 
 {{ bits.collecting(pending, "Counts below do not include it yet.") }}
+
+{% if watched and not f_watch %}
+{# THE CA WATCH LIST. A CA leaving the business or losing browser trust turns
+   every certificate it issued into somebody's problem on a date; the count
+   links to exactly those rows. #}
+<div class="card ex-watchcard">
+  <div class="card-b">
+    <b>⚑ {{ watched }} certificate{{ 's' if watched != 1 }} from a CA that is
+      leaving or distrusted</b>
+    <span class="sub">each row says what was announced, with a link to the
+      announcement</span>
+    <a class="btn btn-ghost tbtn" href="{{ href(band=band, month=month, watch='1') }}">Show them</a>
+  </div>
+</div>
+{% endif %}
 
 {% if notes %}
 {# Something that could not be read is part of the answer: an empty radar must
@@ -564,6 +603,8 @@
         </div>
         {% endif %}
         {% if r.note %}<div class="ex-note">⚠ {{ r.note }}</div>{% endif %}
+        {% if r.watch %}<div class="ex-watch">⚑ {{ r.watch.reason }} ·
+          <a href="{{ r.watch.link }}" target="_blank" rel="noopener noreferrer">the announcement</a></div>{% endif %}
       </div>
       <div class="ex-act">
         <span class="ex-tag {{ r.renewal }}">

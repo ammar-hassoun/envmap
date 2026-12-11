@@ -50,6 +50,17 @@
   <div class="dfield" data-pve-only><label for="mv_node">Node</label><select id="mv_node" name="dst_node"></select></div>
   <div class="dfield"><label for="mv_store" data-store-label>Disks go on</label><select id="mv_store" name="storage" required></select></div>
   <div class="dfield" data-pve-only><label for="mv_iso">{{ "Helper's CD on" if off else 'Receiver CD on' }}</label><select id="mv_iso" name="iso_storage"></select></div>
+  {% if flavor == 'proxmox' and off %}
+  <div class="dfield" data-esxi-only><label for="mv_bus">Its disks on ESXi</label>
+    <select id="mv_bus" name="disk_bus">
+      <option value="">the kind its machine has now (SATA or IDE)</option>
+      <option value="pvscsi">VMware paravirtual SCSI</option>
+      <option value="sata">SATA</option>
+      <option value="ide">IDE (4 disks at most)</option>
+    </select>
+    <span class="hint">A system starts only from a controller its start-up image has a driver for, and an image
+      built on Proxmox seldom has VMware's. Choose paravirtual SCSI only if its image carries vmw_pvscsi.</span></div>
+  {% endif %}
 </div></div>
 
 <div class="card"><div class="card-h">Network cards</div><div class="card-b">

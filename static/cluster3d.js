@@ -28,8 +28,24 @@
   var SKY = 3.4;          // where Services float
   var GATE = 6.6;         // where routes float, above the Services they feed
   var CELLAR = -2.6;      // where volumes hang, under the pods that mount them
+  /* In a pipeline hall (app/pipescene.py) a pipeline is a production line: an
+     inlet, a machine for each stage its pipe runs through, in the order they
+     run, and an outlet. These are its measures; `row` is the floor a line and
+     its character take, wider than a pod's so you can walk between lines. */
+  var LINE = { inlet: 1.5, step: 1.4, outlet: 1.8, y: 0.66, row: 3.0, back: 0.55, front: 0.62 };
 
   function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function lineLong(p) { return LINE.inlet + Math.max(((p.pipe || {}).stages || []).length, 3) * LINE.step + LINE.outlet; }
+  /* Where along its line a pipeline's character stands: at the machine its run
+     stopped at (the one that failed, or the one working now), out by the
+     outlet when it passed, and at the inlet while it waits or was stopped. A
+     running one walks along its line as its stages finish. */
+  function lineStop(p) {
+    var pp = p.pipe || {}, st = pp.stages || [], i;
+    for (i = 0; i < st.length; i++) if (st[i].status === 'failed' || st[i].status === 'running') return LINE.inlet + (i + 0.5) * LINE.step;
+    if (pp.status === 'success') return lineLong(p) - LINE.outlet * 0.45;
+    return LINE.inlet * 0.4;
+  }
   function hash(s) {
     var h = 2166136261;
     for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
@@ -100,7 +116,7 @@
     });
     plats.sort(function (a, b) { return a.rank - b.rank || by(function (p) { return p.key; })(a, b); });
 
-    var PAD = 0.3, M = 0.9, pos = {};
+    var PAD = 0.3, M = 0.9, pos = {}, lines = {};
     plats.forEach(function (pl) {
       var blocks = {};
       pl.pods.forEach(function (p) {
@@ -111,9 +127,11 @@
       var area = 0, widest = 0;
       pl.blocks.forEach(function (b) {
         b.pods.sort(by(function (p) { return p.wl + '\u0000' + p.name; }));
-        b.cols = Math.max(1, Math.ceil(Math.sqrt(b.pods.length)));
+        // a pipeline has a line of its own, as long as its longest neighbour's
+        b.cols = PIPES ? 1 : Math.max(1, Math.ceil(Math.sqrt(b.pods.length)));
         b.rows = Math.max(1, Math.ceil(b.pods.length / b.cols));
-        b.w = b.cols * S + PAD * 2; b.d = b.rows * S + PAD * 2;
+        b.w = PIPES ? Math.max.apply(null, b.pods.map(lineLong)) + PAD * 2 : b.cols * S + PAD * 2;
+        b.d = b.rows * (PIPES ? LINE.row : S) + PAD * 2;
         area += (b.w + 0.5) * (b.d + 0.5); widest = Math.max(widest, b.w);
       });
       pl.blocks.sort(function (a, b) { return b.d - a.d || by(function (x) { return x.key; })(a, b); });
@@ -132,6 +150,12 @@
       pl.blocks.forEach(function (b) {
         b.x += pl.x + M; b.z += pl.z + M;
         b.pods.forEach(function (p, i) {
+          if (PIPES) {      // its pipe at the back of its row, and itself on the aisle's side of it, where its run stopped
+            var front = pl.side > 0 ? -1 : 1, zc = b.z + PAD + (i + 0.5) * LINE.row;
+            lines['pod:' + p.id] = { x0: b.x + PAD, z: zc - front * LINE.back, len: lineLong(p), front: front };
+            pos['pod:' + p.id] = { x: b.x + PAD + lineStop(p), y: R + 0.06, z: zc + front * LINE.front };
+            return;
+          }
           pos['pod:' + p.id] = {
             x: b.x + PAD + (i % b.cols + 0.5) * S, y: R + 0.06,
             z: b.z + PAD + (Math.floor(i / b.cols) + 0.5) * S };
@@ -181,7 +205,7 @@
     (data.links || []).forEach(function (l) {
       if (members[l.from] && pos['svc:' + l.to]) edges.push({ kind: 'link', a: 'wl:' + l.from, b: 'svc:' + l.to, via: l.via });
     });
-    return { plats: plats, pos: pos, edges: edges, members: members, w: all.w, d: all.d };
+    return { plats: plats, pos: pos, edges: edges, members: members, w: all.w, d: all.d, lines: lines };
   }
 
   /* Who is connected to whom, looked up from either end. */
@@ -256,6 +280,7 @@
     var r = ix.ref[key], kind = key.slice(0, key.indexOf(':'));
     if (!r) return '';
     var n = plural;
+    if (kind === 'pod' && PIPES) return pipeSpeech(r);
     if (kind === 'pod') {
       var tech = r.tech && techs[r.tech], who = tech ? 'I am ' + tech.label + '. ' : '';
       var use = r.mem != null && r.mem_lim ? ' I am using ' + fmtMem(r.mem) + ' of my ' + fmtMem(r.mem_lim) + '.'
@@ -275,6 +300,58 @@
       : r.selects ? 'Nobody answers behind me: my selector matches no pod.' : 'I point outside the cluster.';
     if (kind === 'route') return 'I let ' + ((r.hosts || []).join(', ') || 'traffic') + ' in' + (r.tls ? ', over TLS.' : '.');
     return (r.size || 'No size') + ', ' + String(r.status || '').toLowerCase() + ((r.pods || []).length ? ', mounted by ' + n(r.pods.length, 'pod') + '.' : ', and nobody mounts me.');
+  }
+
+  /* A pipeline speaks for its last run, in its own words: what failed and
+     where, what is running, what it waits for, or that it passed. */
+  function pipeSpeech(r) {
+    var p = r.pipe || {}, num = p.number != null ? ' #' + p.number : '';
+    if (p.status === 'failed') return 'Build' + num + ' failed' + (p.failed ? ' at ' + p.failed.stage + (p.failed.step ? ', in ' + p.failed.step : '') : '') + ', ' + (p.started || 'just now') + '.'
+      + (p.last_success && p.last_success.when ? ' I last passed ' + p.last_success.when + '.' : ' I have not passed lately.');
+    if (p.status === 'running') {
+      var at = (p.stages || []).filter(function (x) { return x.status === 'running'; })[0];
+      return 'Build' + num + ' is running' + (at ? ', in ' + at.name : '') + '. Started ' + (p.started || 'just now') + '.';
+    }
+    if (p.status === 'pending') return 'I am waiting to run' + (r.problem && r.problem !== 'queued' ? ' (' + r.problem.replace(/^queued: /, '') + ')' : '') + '.';
+    if (p.status === 'cancelled') return 'Build' + num + ' was stopped before it finished.';
+    if (p.status === 'success') return 'Build' + num + ' passed' + (p.duration ? ' in ' + p.duration : '') + ', ' + (p.started || 'recently') + '.'
+      + (r.tone === 'warn' ? ' But I fail more often than I pass.' : '');
+    return 'Nobody has told me how my last build went.';
+  }
+  function stagesLine(r) {
+    var p = r.pipe || {};
+    if (!p.stages_read) return 'My stages have not been read yet. Ask me again in a moment.';
+    if (!(p.stages || []).length) return p.stages_note || 'My provider does not report stages.';
+    var mark = { success: '✓', failed: '✕', running: '▶', skipped: '–', pending: '○' };
+    return p.stages.map(function (x) { return (mark[x.status] || '·') + ' ' + x.name + (x.duration ? ' (' + x.duration + ')' : ''); }).join('    ');
+  }
+  function keeperLine(r) {
+    var p = r.pipe || {}, m = r.mgr || {};
+    return m.tool + ' runs me' + (m.detail ? ', in ' + m.detail : '') + (p.branch ? ', from the branch ' + p.branch : '') + '.'
+      + (p.by ? ' ' + p.by + ' started my last build.' : p.cause ? ' My last build: ' + p.cause.replace(/^Started/, 'started') + '.' : '')
+      + (p.url ? ' My page is ' + p.url + '.' : '');
+  }
+  var STAGE_TONE = { success: 'ok', failed: 'bad', running: 'warn' };      // anything else (skipped, pending, unknown) is idle
+  /* What a pipeline mutters as you walk past: its last run, one fact a line. */
+  function pipeMurmurs(r) {
+    var p = r.pipe || {}, out = [], num = p.number != null ? '#' + p.number : '';
+    function say(text) { out.push({ text: text, to: '' }); }
+    if (p.status === 'failed') {
+      say('Help! I failed' + (p.failed ? ' at ' + p.failed.stage + (p.failed.step ? ' → ' + p.failed.step : '') : '') + '.');
+      if (p.last_success && p.last_success.when) say('I last passed ' + p.last_success.when + '.');
+      return out;
+    }
+    if (p.status === 'running') { say(pipeSpeech(r)); return out; }
+    if (p.status === 'pending') { say(pipeSpeech(r)); return out; }
+    if (p.status === 'cancelled') { say('Somebody stopped build ' + num + '.'); return out; }
+    if (p.status === 'success') {
+      say('Build ' + num + ' passed' + (p.duration ? ' in ' + p.duration : '') + '.');
+      if (r.tone === 'warn') say('Green now, but I fail more often than I pass.');
+      else if (typeof p.health === 'number') say('Health ' + p.health + '%.');
+      if (p.branch) say('I build ' + p.branch + '.');
+      if (p.by) say(p.by + ' started me.');
+    }
+    return out;
   }
 
   /* "Who manages you?" The answer is the verdict app/scene.py read off the
@@ -349,7 +426,8 @@
   function plea(key, ix, techs) {
     var r = ix.ref[key], m, parts;
     if (!r) return '';
-    if (key.indexOf('pod:') || (r.tone !== 'bad' && r.tone !== 'warn')) return speech(key, ix, techs);
+    if (key.indexOf('pod:') || (r.tone !== 'bad' && r.tone !== 'warn')) return r.pipe ? pipeSpeech(r) : speech(key, ix, techs);
+    if (r.pipe) return pipeSpeech(r) + ' Can you help me?';
     m = r.mgr || {};
     if (r.mood === 'hot') parts = ['I am nearly at my limit' + (r.mem != null && r.mem_lim ? ': I am using ' + fmtMem(r.mem) + ' of my ' + fmtMem(r.mem_lim) : '') + '.'];
     else parts = [WHY[r.problem] ? WHY[r.problem] + (/loop/i.test(r.problem) ? '.' : ' (' + r.problem + ').') : 'Kubernetes says ' + (r.problem || r.phase) + ' about me.'];
@@ -372,6 +450,7 @@
     function say(text, to) { out.push({ text: text, to: to || '' }); }
     function last(path) { return String(path).split('/').pop(); }
     if (kind !== 'pod') { say(speech(key, ix, techs)); return out; }
+    if (r.pipe) return pipeMurmurs(r);
     if (r.tone === 'bad') {
       say('Help! ' + (WHY[r.problem] || 'Kubernetes says ' + (r.problem || r.phase)) + '.');
       if (r.restarts) say(plural(r.restarts, 'restart') + ', and I am still trying.');
@@ -403,11 +482,101 @@
   }
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { layout: layout, buildIndex: buildIndex, related: related, speech: speech, plea: plea, murmurs: murmurs,
+    module.exports = { layout: layout, buildIndex: buildIndex, related: related, speech: speech, plea: plea, murmurs: murmurs, LINE: LINE, lineLong: lineLong, lineStop: lineStop,
       managedLine: managedLine, linksLine: linksLine, killWhy: killWhy, killLine: killLine, killed: killed, fmtCpu: fmtCpu, fmtMem: fmtMem, hash: hash };
   }
   if (typeof document === 'undefined') return;
   var stage = document.getElementById('c3d');
+  /* A CI connection's pipelines, drawn where a cluster's pods are drawn
+     (app/pipescene.py): every pipeline is a character on its lane, with the
+     same soul, and what it says and can be asked is a pipeline's. */
+  var PIPES = !!stage && stage.getAttribute('data-kind') === 'pipelines';
+  var DOCTOR_URL = PIPES ? '/pipelines/3d/doctor.json' : '/clusters/3d/doctor.json';      // a hall's path is the Pipelines area's
+  var POD = PIPES ? 'pipeline' : 'pod';     // what a character is, in the words people read
+  /* A pipeline's line, drawn every frame from its last run (app/pipescene.py,
+     through ci.stages): the inlet tank with its valve wheel, the pipe on its
+     stands, and a machine for each stage the pipe runs through, its window and
+     lamp in the stage's colour: green passed, red failed, amber working now,
+     dark not reached. Light flows along the pipe from the inlet as far as the
+     run got, and builds ride it in that colour; at the machine that failed
+     they stop, it throws sparks and smoke and leaks red onto the floor, and
+     nothing beyond it is lit. The one working now turns its gear. A line that
+     passed delivers its crates at the outlet. Nothing on it is scenery: every
+     light is a stage's state, and a line nobody could read has no machines. */
+  var STEEL = [0.36, 0.4, 0.5], IRON = [0.15, 0.17, 0.23], TANKC = [0.3, 0.33, 0.42], VALVE = [0.86, 0.24, 0.18], CRATE = [0.62, 0.44, 0.24], LANEC = [0.55, 0.37, 0.13], OFFC = [0.13, 0.14, 0.18];
+  function pipeStages(t) {
+    if (!PIPES || !lay || !lay.lines) return;
+    var lookX = walk ? walk.x : ex, lookZ = walk ? walk.z : ez;
+    (data.pods || []).forEach(function (p) {
+      var key = 'pod:' + p.id, L = lay.lines[key], it = items[key];
+      if (!L) return;
+      var pp = p.pipe || {}, st = pp.stages || [], n = Math.max(st.length, 3), y = LINE.y, z = L.z, x0 = L.x0, x1 = x0 + L.len, fz = L.front;
+      var k = it && it.dim ? 0.3 : 1, near2 = Math.hypot((x0 + x1) / 2 - lookX, z - lookZ) < 55, stop = -1, i, j, s, sx, tone, c, beat, u, a;
+      function d(q) { return [q[0] * k, q[1] * k, q[2] * k]; }
+      for (i = 0; i < st.length; i++) if (st[i].status === 'failed' || st[i].status === 'running') { stop = i; break; }
+      var passed = pp.status === 'success' && stop < 0, failed = stop >= 0 && st[stop].status === 'failed';
+      var reach = stop >= 0 ? x0 + LINE.inlet + (stop + 0.5) * LINE.step : passed ? x1 - 0.5 : x0 + 0.9;
+      var flow = TONEF[stop >= 0 && !failed ? 'warn' : 'ok'];
+      // the pipe, on its stands
+      solid(SOFT, (x0 + 0.6 + x1 - 0.6) / 2, y, z, x1 - x0 - 1.2, 0.36, 0.36, d(STEEL), 0.03, 0, 0, 0);
+      for (i = 0; i <= n; i++) {
+        sx = x0 + LINE.inlet + i * LINE.step;
+        solid(BOX, sx, y, z, 0.1, 0.48, 0.48, d(STEEL), 0, 0, 0, 0);                 // a flange between two machines
+        solid(BOX, sx, y / 2, z, 0.08, y, 0.08, d(IRON), 0, 0, 0, 0);               // and its stand
+      }
+      // the inlet: a tank, and its valve in the colour of the pipeline's state
+      solid(SOFT, x0 + 0.55, 0.62, z, 0.78, 1.24, 0.78, d(IRON), 0, 0, 0, 0);
+      solid(BOX, x0 + 0.55, 1.28, z, 0.86, 0.08, 0.86, d(STEEL), 0, 0, 0, 0);
+      if (near2) for (i = 0; i < 8; i++) {
+        a = i * TAU / 8 + (calm || stop < 0 ? 0 : t * 0.8);
+        solid(BOX, x0 + 0.55 + Math.cos(a) * 0.26, 0.78 + Math.sin(a) * 0.26, z + fz * 0.42, 0.13, 0.13, 0.06, d(VALVE), 0.1, 0, 0, 0);
+      }
+      cube(x0 + 0.55, 1.05, z + fz * 0.4, 0.4, 0.12, 0.02, d(TONEF[p.tone] || TONEF.idle), 1.2, 0, 0, 1, 3);
+      // the machines, one for each stage
+      for (i = 0; i < n; i++) {
+        s = st[i]; sx = x0 + LINE.inlet + (i + 0.5) * LINE.step;
+        tone = s ? STAGE_TONE[s.status] || 'idle' : 'idle'; c = TONEF[tone];
+        beat = calm ? 0.6 : tone === 'bad' ? 0.5 + 0.5 * Math.sin(t * 6) : tone === 'warn' ? 0.5 + 0.5 * Math.sin(t * 3 + i) : 0.5;
+        var dead = !s || (tone === 'idle');
+        solid(SOFT, sx, 0.7, z, 0.66, 1.2, 0.66, d(dead ? [0.1, 0.11, 0.15] : IRON), 0, 0, 0, 0);          // its tank, the pipe through it
+        solid(BALL, sx, 1.3, z, 0.66, 0.44, 0.66, d(dead ? [0.14, 0.15, 0.2] : TANKC), 0, 0, 0, 0);          // its dome
+        // the band round it and its window, in its colour; a machine the run never reached is dark, not grey-lit
+        solid(BOX, sx, 0.98, z, 0.72, 0.07, 0.72, d(dead ? OFFC : c), dead ? 0 : 0.5 + beat * 0.5, 0, 0, 0);
+        if (dead) solid(BOX, sx, 0.62, z + fz * 0.335, 0.42, 0.4, 0.02, d(OFFC), 0, 0, 0, 0);
+        else cube(sx, 0.62, z + fz * 0.335, 0.42, 0.4, 0.02, d(c), 0.6 + beat * 0.7, 0, 0, 1, 3);
+        solid(BALL, sx, 1.58, z, 0.22, 0.22, 0.22, d(dead ? OFFC : c), dead ? 0 : 0.7 + beat * 0.8, 0, 0, 0);   // its lamp
+        // the way the line runs, on the floor in front of it: lit as far as the run got
+        a = sx - LINE.step / 2;
+        if (i) for (j = -1; j <= 1; j += 2) solid(BOX, a + 0.05, 0.02, z + fz * 0.62 + j * 0.1, 0.32, 0.02, 0.07, d(a < reach ? flow : [0.25, 0.27, 0.33]), a < reach ? 0.9 : 0.1, j * 0.7854, 0, 0);
+        if (!near2 || calm || k < 1) continue;
+        if (tone === 'bad') {      // sparks, smoke, and what it spilt
+          for (j = 0; j < 5; j++) {
+            u = (t * 1.3 + j / 5 + p.id.length * 0.13) % 1; a = j * 2.4 + Math.floor(t * 1.3 + j / 5) * 1.7;
+            glo(sx + Math.cos(a) * u * 0.9, 1.0 + u * 0.9 - u * u * 1.4, z + fz * 0.45 + Math.sin(a) * u * 0.5, 0.16, j % 2 ? [1.0, 0.75, 0.3] : [1.0, 0.35, 0.2], (1 - u) * 1.4);
+            u = (t * 0.32 + j / 5) % 1;
+            glo(sx + Math.sin(j * 1.9 + t * 0.5) * 0.25, 1.5 + u * 2.6, z - fz * 0.1, 0.35 + u * 0.9, [0.24, 0.22, 0.25], (1 - u) * 0.75);
+          }
+          cube(sx + 0.2, 0.012, z + fz * 0.75, 1.1, 0.01, 0.6, c, 0.7 + 0.3 * beat, 0, 0, 1, 3);
+        } else if (tone === 'warn') {      // the gear on its face turns while it works
+          for (j = 0; j < 6; j++) { a = j * TAU / 6 + t * 2.2; solid(BOX, sx + Math.cos(a) * 0.17, 0.74 + Math.sin(a) * 0.17, z + fz * 0.45, 0.09, 0.09, 0.05, [0.95, 0.8, 0.45], 0.4, 0, 0, 0); }
+        }
+      }
+      // the light in the pipe, from the inlet as far as the run got, and the builds riding it
+      if (reach > x0 + 1.0) {
+        beam(x0 + 0.9, y + 0.2, z, reach, y + 0.2, z, d(flow), 1.0, 0.13, 0, 1, calm ? 0 : 1.4, 4, p.id.length * 0.37);
+        beam(x0 + 0.9, y, z + fz * 0.19, reach, y, z + fz * 0.19, d(flow), 0.7, 0.07, 0, 1, calm ? 0 : 1.4, 6, p.id.length * 0.61);
+        if (near2 && !calm) for (j = 0; j < 4; j++) {
+          u = (t * 0.22 + j / 4) % 1; sx = x0 + 0.9 + u * (reach - x0 - 0.9);
+          cube(sx, y + 0.34, z, 0.26, 0.26, 0.26, d(flow), 1.5, t * 2 + j, 0, 1, 0);
+        }
+        if (failed && near2 && !calm) glo(reach - 0.35, y + 0.2, z, 0.6 + 0.3 * Math.sin(t * 8), TONEF.bad, 0.8);
+      }
+      // the outlet: a chute, and crates when it passed
+      solid(BOX, x1 - 0.55, 0.35, z, 0.7, 0.08, 0.7, d(IRON), 0, 0, 0.35, 0);
+      if (passed) for (j = 0; j < 3; j++) solid(BOX, x1 - 0.7 + (j % 2) * 0.42, 0.21 + (j > 1 ? 0.4 : 0), z + fz * 0.1 + (j % 2 ? 0.05 : -0.05), 0.38, 0.38, 0.38, d(CRATE), 0.05, j * 0.3, 0, 0);
+      if (passed) cube(x1 - 0.5, 0.95, z, 0.18, 0.18, 0.18, d(TONEF.ok), 1.2, calm ? 0 : t, 0, 1, 2);
+    });
+  }
   if (!stage) return;
   /* Two worlds share this stage. A cluster is this file's own. The CITY
      (data-city) is every cluster as a building, drawn by cluster3d-city.js
@@ -429,7 +598,8 @@
   var MOOD_WORDS = [['happy', 'Healthy'], ['crying', 'Failing'], ['dizzy', 'Crash-looping'],
     ['worried', 'Not ready'], ['hot', 'Near its limit'], ['sleeping', 'No machine for it'],
     ['hatching', 'Starting'], ['leaving', 'Terminating'], ['done', 'Completed']];
-  var TONE_WORDS = [['ok', 'healthy'], ['bad', 'failing'], ['warn', 'need a look'], ['info', 'changing'], ['idle', 'completed']];
+  var TONE_WORDS = PIPES ? [['ok', 'passing'], ['bad', 'failing'], ['warn', 'need a look'], ['info', 'running'], ['idle', 'stopped']]
+    : [['ok', 'healthy'], ['bad', 'failing'], ['warn', 'need a look'], ['info', 'changing'], ['idle', 'completed']];
   var FONT = 'ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif';
   var EMOJI = '"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif';
 
@@ -568,7 +738,7 @@
     lay.bays = null;
     if (HALL) {      // a bay: where it stands, how big, which side of the aisle, and what kind (1 control plane, 2 no machine, 3 not ready)
       lay.bays = new Float32Array(lay.plats.length * 6);
-      lay.plats.forEach(function (pl, i) { lay.bays.set([pl.x, pl.z, pl.w, pl.d, pl.side || 0, pl.limbo ? 2 : pl.node && !pl.node.ready ? 3 : pl.rank === 0 ? 1 : 0], i * 6); });
+      lay.plats.forEach(function (pl, i) { lay.bays.set([pl.x, pl.z, pl.w, pl.d, pl.side || 0, (PIPES ? 10 : 0) + (pl.limbo ? 2 : pl.node && !pl.node.ready ? 3 : pl.rank === 0 ? 1 : 0)], i * 6); });      // 10 and up: a lane of pipelines
     }
     lay.plats.forEach(function (pl) { pl.ring = ringOf(pl); });
     var now = performance.now() / 1000, seen = {}, order = 0;
@@ -607,8 +777,8 @@
     if (d.error) {
       lost = true;
       $('c3dLive').className = 'c3d-live bad';
-      $('c3dLive').textContent = 'could not read the cluster: ' + d.error;
-      if (first) veil('This cluster did not answer (' + d.error + '). Nothing is drawn, because an empty picture would look like a healthy one. Trying again…', true);
+      $('c3dLive').textContent = (PIPES ? 'could not read the pipelines: ' : 'could not read the cluster: ') + d.error;
+      if (first) veil((PIPES ? 'This CI system did not answer (' : 'This cluster did not answer (') + d.error + '). Nothing is drawn, because an empty picture would look like a healthy one. Trying again…', true);
       return;
     }
     data = d; ix = buildIndex(d); lastOk = Date.now(); lost = false;
@@ -642,7 +812,7 @@
         lost = true;
         $('c3dLive').className = 'c3d-live bad';
         $('c3dLive').textContent = 'lost contact with the portal, retrying';
-        if (!data) veil('Could not load the cluster: ' + (e && e.message || 'no answer') + '. Trying again…', true);
+        if (!data) veil((PIPES ? 'Could not load the pipelines: ' : 'Could not load the cluster: ') + (e && e.message || 'no answer') + '. Trying again…', true);
       })
       .then(function () { busy = false; timer = setTimeout(poll, 8000); });
   }
@@ -661,7 +831,8 @@
       box.appendChild(b);
     });
     var m = el('span', 'c3d-tot quiet'); m.style.cursor = 'default';
-    m.textContent = (t.nodes_ready || 0) + ' of ' + (t.nodes || 0) + ' machines ready · ' + (t.services || 0) + ' services · ' + (t.claims || 0) + ' volumes';
+    m.textContent = PIPES ? plural(t.pods || 0, 'pipeline') + ' in ' + plural(t.nodes || 0, 'lane') + ' · ' + (data.provider || '')
+      : (t.nodes_ready || 0) + ' of ' + (t.nodes || 0) + ' machines ready · ' + (t.services || 0) + ' services · ' + (t.claims || 0) + ' volumes';
     box.appendChild(m);
     if (t.unlimited) {
       var u = el('span', 'c3d-tot quiet'); u.style.cursor = 'default';
@@ -758,11 +929,40 @@
       head.appendChild(w); head.appendChild(close); box.appendChild(head);
     }
     function state(text, tone) { var s = el('div', 'c3d-state', text); s.style.setProperty('--c', rgba(TONE[tone], 1)); box.appendChild(s); }
-    if (kind === 'pod' && ref) {
+    if (kind === 'pod' && ref && PIPES) {
+      var pc = el('canvas'); pc.width = pc.height = 92; var pk = pc.getContext('2d'), pp = ref.pipe || {};
+      pk.drawImage(ball(CERAMIC), 4, 4, 84, 84); face(pk, 46, 46, 42, ref.mood);
+      title(pc, 'Pipeline · ' + ref.ns, ref.name);
+      state(pipeSpeech(ref), ref.tone);
+      kv(box, [['Build', pp.number != null ? '#' + pp.number : ''], ['Branch', pp.branch], ['Run by', (ref.mgr || {}).tool],
+        ['Lane', ref.ns], ['Started by', pp.by || (pp.cause || '').replace(/^Started by /, '')], ['Took', pp.duration], ['Health', typeof pp.health === 'number' ? pp.health + '%' : ''],
+        ['Last passed', pp.last_success && pp.last_success.when ? pp.last_success.when + (pp.last_success.number != null ? ' · #' + pp.last_success.number : '') : 'not lately'],
+        ['Last failed', pp.last_failure && pp.last_failure.when ? pp.last_failure.when + (pp.last_failure.number != null ? ' · #' + pp.last_failure.number : '') : '']]);
+      box.appendChild(el('div', 'c3d-h', 'Stages'));
+      if (!(pp.stages || []).length) box.appendChild(el('p', 'c3d-note', pp.stages_read ? (pp.stages_note || 'Its provider reports no stages for this run.') : 'Its stages are being read; they arrive with the next look.'));
+      else {
+        var ol = el('ol', 'c3d-stages');
+        pp.stages.forEach(function (x) {
+          var li = el('li', x.status === 'failed' ? 'bad' : ''), why = x.status === 'failed' && pp.failed && pp.failed.step;
+          li.style.setProperty('--c', rgba(TONE[STAGE_TONE[x.status] || 'idle'], 1));
+          li.appendChild(el('span', '', x.name + (why ? '  →  ' + pp.failed.step : '')));
+          li.appendChild(el('em', '', x.status + (x.duration ? ' · ' + x.duration : '')));
+          ol.appendChild(li);
+        });
+        box.appendChild(ol);
+      }
+      if (ref.tone === 'bad') box.appendChild(el('p', 'c3d-note', 'Walk up to it and ask “Why are you failing?” for the end of its log, or call the doctor (H).'));
+      var pa = el('div', 'c3d-acts');
+      [[(ref.mgr || {}).tool ? 'Open in ' + ref.mgr.tool : 'Open', pp.url],
+       ['On the Pipelines page', base + '&q=' + encodeURIComponent(ref.name)]].forEach(function (a) {
+        if (!a[1]) return;
+        var l = el('a', '', a[0]); l.href = a[1]; if (walk || /^https?:/.test(a[1])) { l.target = '_blank'; l.rel = 'noopener'; } pa.appendChild(l); });
+      box.appendChild(pa);
+    } else if (kind === 'pod' && ref) {
       var c = el('canvas'); c.width = c.height = 92; var k = c.getContext('2d');
       var tech = ref.tech && data.techs[ref.tech];
       k.drawImage(ball(CERAMIC), 4, 4, 84, 84); face(k, 46, 46, 42, ref.mood);
-      title(c, (tech ? tech.label + ' pod' : 'Pod') + ' · ' + ref.ns, ref.name);
+      title(c, PIPES ? 'Pipeline · ' + ref.ns : (tech ? tech.label + ' pod' : 'Pod') + ' · ' + ref.ns, ref.name);
       var word = (MOOD_WORDS.filter(function (m) { return m[0] === ref.mood; })[0] || [])[1];
       state((ref.problem || word) + ' · ready ' + ref.ready + ' · ' + ref.restarts + ' restart' + (ref.restarts === 1 ? '' : 's') + ' · ' + ref.age + ' old', ref.tone);
       kv(box, [['Machine', ref.node || 'none yet'], ['Belongs to', ref.workload ? ref.kind + ' ' + ref.workload : 'nothing (a bare pod)'],
@@ -826,7 +1026,7 @@
           ['Pods', nd.pods + (nd.pods_cap ? ' of ' + nd.pods_cap + ' allowed' : '')],
           ['CPU', nd.cpu_pct == null ? fmtCpu(nd.cpu_cap) : nd.cpu_pct + '% of ' + fmtCpu(nd.cpu_cap)],
           ['Memory', nd.mem_pct == null ? fmtMem(nd.mem_cap) : nd.mem_pct + '% of ' + fmtMem(nd.mem_cap)]]);
-      } else state(pl.count + ' pod' + (pl.count === 1 ? '' : 's') + (pl.bad ? ' · ' + pl.bad + ' failing' : ''), pl.bad ? 'bad' : 'ok');
+      } else state(plural(pl.count, POD) + (pl.bad ? ' · ' + pl.bad + ' failing' : ''), pl.bad ? 'bad' : 'ok');
       section(box, 'Pods that need somebody', pl.pods.filter(function (p) { return p.tone === 'bad' || p.tone === 'warn'; })
         .map(function (p) { return ['pod:' + p.id, p.name, p.problem || p.phase]; }), 'svc');
       if (nd) { var na = el('div', 'c3d-acts'), nl = el('a', '', 'In the machine table'); nl.href = base + '&tab=nodes'; na.appendChild(nl); box.appendChild(na); }
@@ -1410,10 +1610,11 @@
 
     // the machines: each an island, and on it a hall (a post at every corner
     // and a frame overhead), so that on foot a machine is a room you are in
+    pipeStages(t);
     nIsles = 0;
     lay.plats.forEach(function (pl, n) {
       var nd = pl.node;
-      var c = pl.limbo ? TONEF.info : nd ? (!nd.ready ? TONEF.bad : nd.pressure.length || !nd.schedulable ? TONEF.warn : ISLE) : ISLE;
+      var c = PIPES ? (pl.bad ? [0.6, 0.26, 0.16] : LANEC) : pl.limbo ? TONEF.info : nd ? (!nd.ready ? TONEF.bad : nd.pressure.length || !nd.schedulable ? TONEF.warn : ISLE) : ISLE;
       var lit = selKey === 'plat:' + pl.key || hoverKey === 'plat:' + pl.key || (walk && walk.near === 'plat:' + pl.key);
       var off = found && !found['plat:' + pl.key] && !pl.pods.some(function (p) { return found['pod:' + p.id]; });
       var load = nd && nd.cpu_pct != null ? clamp(nd.cpu_pct / 100, 0, 1) : 0.3, dimI = off ? 0.3 : 1;
@@ -1427,8 +1628,8 @@
       }
       // its core stands in the first corner: a rack of servers, with what the
       // machine is using lit up its two faces
-      rack(pl.x + 0.1, pl.z + 0.1, nd, lit, dimI, t, n);
-      pl.blocks.forEach(function (b) {      // a plinth under each namespace's rows
+      if (!PIPES) rack(pl.x + 0.1, pl.z + 0.1, nd, lit, dimI, t, n);      // a lane of pipelines has no server: its lines are fed from the main behind it
+      if (!PIPES) pl.blocks.forEach(function (b) {      // a plinth under each namespace's rows
         var bc = hue3(hash(b.key || 'none') % 360), k2 = ((focusNs && groupBy === 'node' && b.key !== focusNs) || off) ? 0.25 : 1;
         cube(b.x + b.w / 2, 0.03, b.z + b.d / 2, b.w - 0.14, 0.06, b.d - 0.14, [bc[0] * k2, bc[1] * k2, bc[2] * k2], 0.2, 0, 0, 1, 4);
       });
@@ -1571,7 +1772,7 @@
       var k = F / best[2]; if (k * pl.w < 46) return;      // too small on screen to carry a name
       var nd = pl.node, name = pl.limbo ? 'not on any machine' : pl.key;
       var cp = nd && (nd.roles || []).some(function (r) { return r === 'control-plane' || r === 'master'; });
-      var text = name + (cp ? ' · control plane' : '') + (nd && !nd.ready ? ' · NOT READY' : '') + (nd && !nd.schedulable ? ' · cordoned' : '') + ' · ' + pl.count + ' pods' + (pl.bad ? ' · ' + pl.bad + ' failing' : '')
+      var text = name + (cp ? ' · control plane' : '') + (nd && !nd.ready ? ' · NOT READY' : '') + (nd && !nd.schedulable ? ' · cordoned' : '') + ' · ' + plural(pl.count, POD) + (pl.bad ? ' · ' + pl.bad + ' failing' : '')
         + (nd && nd.cpu_pct != null ? ' · cpu ' + nd.cpu_pct + '%' : '') + (nd && nd.mem_pct != null ? ' · mem ' + nd.mem_pct + '%' : '');
       tag(best[0], best[1] + 10, text, selKey === 'plat:' + pl.key || !!pl.bad, found && !found['plat:' + pl.key] ? 0.3 : 0.95);
       if (k * S >= 30 && labels) pl.blocks.forEach(function (b) {
@@ -1579,6 +1780,19 @@
         g.globalAlpha = 0.75; g.font = '600 10px ' + FONT; g.textAlign = 'left'; g.textBaseline = 'middle';
         g.fillStyle = 'hsl(' + hash(b.key || 'none') % 360 + ',80%,80%)'; g.fillText(b.key || 'no machine yet', p[0], p[1]);
       });
+    });
+  }
+  /* The names of a line's stages, over its machines: for the pipeline in hand
+     (selected, pointed at, or the one you stand beside) and no other, so the
+     hall says little at once. The failed one is written strong. */
+  function stageTags() {
+    var key = [selKey, walk && walk.near, hoverKey].filter(function (k) { return k && !k.indexOf('pod:') && lay.lines && lay.lines[k]; })[0];
+    var p = key && ix.ref[key], L = key && lay.lines[key];
+    if (!p || !L) return;
+    ((p.pipe || {}).stages || []).forEach(function (s, i) {
+      var v = view(L.x0 + LINE.inlet + (i + 0.5) * LINE.step, 1.75, L.z);
+      if (v[2] < NEAR) return;
+      var q = scr(v); tag(q[0], q[1] - 18, s.name, s.status === 'failed', 0.95);
     });
   }
   function names() {
@@ -1601,6 +1815,7 @@
       if (tag(w.sx, w.sy + w.pr * (w.kind === 'pod' ? 1.62 : 1.4) + 4, text, top || r.tone === 'bad', w.fade, top)) room--;
     }
     platTags();
+    if (PIPES) stageTags();
     var now = performance.now() / 1000;
     if (!walk && note && now - note.at < note.keep) tag(W / 2, 14, note.text, true, Math.min(1, (note.keep - (now - note.at)) * 2), true);
     if (walk && !dance) chatter.forEach(function (c) {
@@ -1657,7 +1872,7 @@
     var c = $('c3dCaption'), r = key && ix.ref[key], pl;
     if (!key) c.textContent = '';
     else if (r && !key.indexOf('pod:')) c.textContent = r.name + '   ·   ' + (r.problem || 'healthy') + (r.restarts ? '   ·   ' + r.restarts + ' restart' + (r.restarts === 1 ? '' : 's') : '') + '   ·   ' + r.ns;
-    else { pl = lay.plats.filter(function (p) { return 'plat:' + p.key === key; })[0]; c.textContent = pl ? (pl.limbo ? 'not on any machine' : pl.key) + '   ·   ' + pl.count + ' pods' : ''; }
+    else { pl = lay.plats.filter(function (p) { return 'plat:' + p.key === key; })[0]; c.textContent = pl ? (pl.limbo ? 'not on any machine' : pl.key) + '   ·   ' + plural(pl.count, POD) : ''; }
   }
 
   /* ── life, and the power over it ─────────────────────────────────────
@@ -1728,7 +1943,7 @@
   }
   function useTool() {
     var k = walk.near, r = k && !k.indexOf('pod:') && ix.ref[k], it = r && items[k], now = performance.now() / 1000, kill = tool === 1;
-    if (!r || !it) { toast('Nothing in reach: walk up to a pod'); return; }
+    if (!r || !it) { toast('Nothing in reach: walk up to a ' + POD); return; }
     if (!data.can || !data.can.act) { toast('The ' + (kill ? WEAPONS[me.weapon].name : TOOLS[tool]).toLowerCase() + ' is locked: ' + ((data.can || {}).why || 'not allowed')); return; }
     if (!kill && !/^(Deployment|StatefulSet|DaemonSet)$/.test(r.kind)) { toast('Nothing owns ' + r.name + ', so there is nothing to restart'); return; }
     if (!armed) { arm(useTool); return; }
@@ -2033,7 +2248,7 @@
   function doctorPoll() {
     clearTimeout(docTimer);
     if (!doc.on) return;
-    getJson('/clusters/3d/doctor.json', { since: doc.last }).then(function (d) {
+    getJson(DOCTOR_URL, { since: doc.last }).then(function (d) {
       var fresh = d.notes || [], newest = fresh.length ? fresh[fresh.length - 1].at : 0;
       // the chat keeps everything said, an ended visit included: it is the record, where the picture is the moment
       fresh.forEach(function (n) { if (n.n > doc.logged) { doc.log.push(n); doc.logged = n.n; } });
@@ -2073,7 +2288,7 @@
   function callDoctor(key) {
     var r = key && !key.indexOf('pod:') ? ix.ref[key] : null;
     function tell(text) { toast(text); if (talk) talkShow(text); }
-    fetch('/clusters/3d/doctor.json', { method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json' },
+    fetch(DOCTOR_URL, { method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json' },
       body: new URLSearchParams({ project: QS.get('project'), cluster: QS.get('cluster'), pod: r ? r.ns + '/' + r.name : '', problem: r ? (r.problem || r.phase) : '' }) })
       .then(function (res) { return res.json(); })
       .then(function (d) {
@@ -2111,7 +2326,7 @@
   }
   function saySend(text) {
     var r = walk && walk.near && !walk.near.indexOf('pod:') ? ix.ref[walk.near] : null;
-    fetch('/clusters/3d/doctor.json', { method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json' },
+    fetch(DOCTOR_URL, { method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json' },
       body: new URLSearchParams({ project: QS.get('project'), cluster: QS.get('cluster'), say: text, pod: r ? r.ns + '/' + r.name : '' }) })
       .then(function (res) { return res.json(); })
       .then(function (d) {
@@ -2312,7 +2527,7 @@
     pickAt(walk.x, 12, walk.z, first, { quit: leaveWalk, done: function (was) {
       if (was) { walk.y = pk.y - 0.4; walk.was = walk.y; }      // you come down from the stage into the cluster
       walk.riding = me.ride > 0; walk.dist = RIDES[me.ride].dist;
-      toast(HEROES[me.hero].name + (me.ride ? ' on a ' + RIDES[me.ride].name.toLowerCase() : '') + ' enters the cluster. T talks to the doctor, H calls it');
+      toast(HEROES[me.hero].name + (me.ride ? ' on a ' + RIDES[me.ride].name.toLowerCase() : '') + (PIPES ? ' comes in among the pipelines' : ' enters the cluster') + '. T talks to the doctor, H calls it');
       chatDraw(); grab(); cv.focus({ preventScroll: true });
     } });
     chatDraw();
@@ -2410,7 +2625,7 @@
     if (fromCity) toStreet();
   }
   /* Back out of the door you came in by. */
-  function toStreet() { location.href = '/clusters/city?at=' + encodeURIComponent(QS.get('cluster') || ''); }
+  function toStreet() { location.href = '/clusters/city?at=' + encodeURIComponent(QS.get('cluster') || ''); }      // a hall's `cluster` is its building's id, ci:<connection>
   /* The doctor is in the picture: it has spoken in the last minute and a half
      and is drawn. While it is, talking to it is offered on screen. */
   function docHere() { var now = performance.now() / 1000; return !!(doc.say && doc.placed && now - doc.at < 90 && docLeaving(now) <= 0); }
@@ -2619,9 +2834,9 @@
     var cw = Math.min(520, W * 0.44, W - edge - 40), cx = Math.max(W / 2, edge + cw / 2 + 12);
     compass(all, cx, cw);
     // the objective, under the compass
-    row = won ? 'CLUSTER HEALTHY' : !all.length ? 'NOTHING HERE NEEDS YOU' : all.length + ' POD' + (all.length === 1 ? ' NEEDS' : 'S NEED') + ' HELP   ·   ' + done + ' EXAMINED'
+    row = won ? (PIPES ? 'EVERY PIPELINE GREEN' : 'CLUSTER HEALTHY') : !all.length ? 'NOTHING HERE NEEDS YOU' : all.length + (PIPES ? ' PIPELINE' : ' POD') + (all.length === 1 ? ' NEEDS' : 'S NEED') + ' HELP   ·   ' + done + ' EXAMINED'
       + (doc.calls.length ? '   ·   DOCTOR CALLED' + (doc.hands && !doc.hands.may_change ? ' (MAY EXAMINE, NOT OPERATE)' : '') : '');
-    var title = W - edge > 560 ? 'HEAL THE CLUSTER' : '';      // a narrow stage keeps the count
+    var title = W - edge > 560 ? (PIPES ? 'MAKE THE PIPELINES GREEN' : 'HEAL THE CLUSTER') : '';      // a narrow stage keeps the count
     g.font = '800 11px ' + FONT; wide = Math.min(W - edge - 16, g.measureText('OBJECTIVE   ' + title + '   ' + row).width + 64);
     x = clamp(cx - wide / 2, edge, W - wide - 8);
     plate(x, 46, wide, 22, won || !all.length ? HUDC.ok : HUDC.amber, 0.92); g.globalAlpha = 1;
@@ -2652,7 +2867,7 @@
       g.fillStyle = '#fff'; g.font = '800 ' + Math.round(clamp(W * 0.034, 22, 46)) + 'px ' + FONT; g.shadowColor = 'rgba(80,150,255,.9)'; g.shadowBlur = 24;
       g.fillText((pl.limbo ? 'the waiting room' : pl.key).toUpperCase(), W / 2, H * 0.2);
       g.shadowBlur = 0; g.font = '600 14px ' + FONT; g.fillStyle = '#cfe0ff';
-      g.fillText(pl.count + ' pod' + (pl.count === 1 ? '' : 's') + (pl.bad ? ' · ' + pl.bad + ' failing' : '')
+      g.fillText(plural(pl.count, POD) + (pl.bad ? ' · ' + pl.bad + ' failing' : '')
         + (nd && nd.cpu_pct != null ? ' · cpu ' + nd.cpu_pct + '%' : '') + (nd && nd.mem_pct != null ? ' · memory ' + nd.mem_pct + '%' : ''), W / 2, H * 0.2 + 34);
     }
     var near = walk.near && ix.ref[walk.near];
@@ -2670,12 +2885,12 @@
     // piece and left looked like one that could not be answered.
     var free = !talk && $('c3dSay').hidden && !doc.asked;
     if (free && walk.doc) tag(W / 2, H - 134, 'E or T   talk to ' + docName(), true, 1, true);
-    else if (!talk && walk.near) tag(W / 2, H - 134, 'E   talk to ' + (near ? near.name : 'the machine ' + walk.near.slice(5)), true, 1, true);
+    else if (!talk && walk.near) tag(W / 2, H - 134, 'E   talk to ' + (near ? near.name : (PIPES ? 'the lane ' : 'the machine ') + walk.near.slice(5)), true, 1, true);
     if (free && !walk.doc && docHere()) tag(W / 2, walk.near ? H - 160 : H - 134, 'T   talk to ' + docName(), true, 1, true);
     for (var wid in wl) {
       var m = wl[wid]; if (!m.kind || Math.hypot(m.ax - walk.x, m.az - walk.z) > 7) continue;
       var cv2 = view(m.ax, m.ay + 2.0, m.az); if (cv2[2] < NEAR) continue;
-      var cp2 = scr(cv2); tag(cp2[0], cp2[1] - 24, m.kind + ' ' + m.name + ' · keeps ' + m.n + (m.n === 1 ? ' pod' : ' pods') + ' alive', false, 0.9);
+      var cp2 = scr(cv2); if (!PIPES) tag(cp2[0], cp2[1] - 24, m.kind + ' ' + m.name + ' · keeps ' + m.n + (m.n === 1 ? ' pod' : ' pods') + ' alive', false, 0.9);
     }
     // what you carry, and whether it is live
     var name = tool === 1 ? WEAPONS[me.weapon].name : TOOLS[tool], bx = W - 316, by = H - 124, bw = 300;
@@ -2782,7 +2997,25 @@
     talk = { key: key, relock: talk ? talk.relock : locked(), opts: opts };
     if (locked()) document.exitPointerLock();
     $('c3dTalk').hidden = false; stage.classList.add('talking');
-    if (kind === 'pod') {
+    if (kind === 'pod' && PIPES) {
+      var pq = { conn: QS.get('conn') || (QS.get('cluster') || '').replace(/^ci:/, ''), ref: (r.pipe || {}).ref || '' };
+      $('c3dTalkWho').textContent = r.name + '   ·   pipeline   ·   ' + r.ns;
+      talkShow(pipeSpeech(r));
+      if (r.tone === 'bad') {
+        var f = (r.pipe || {}).failed, broke = f ? 'I broke at ' + f.stage + (f.step ? ', in the step ' + f.step : '') + '. ' : '';
+        opts.push(['Why are you failing?', ask('/pipelines/3d/log.json', pq, broke + 'This is how my last build ended.', broke + 'My provider kept no log for it.')]);
+      }
+      opts.push(['Show me your stages', function () { talkShow(stagesLine(r)); }]);
+      opts.push(['Show me your log', ask('/pipelines/3d/log.json', pq, 'These are the last lines of my build.', 'My provider kept no log for it.')]);
+      opts.push(['Who keeps you?', function () { talkShow(keeperLine(r)); }]);
+      opts.push(['When did you last pass?', function () {
+        var p = r.pipe || {};
+        talkShow((p.last_success && p.last_success.when ? 'I last passed ' + p.last_success.when + (p.last_success.number != null ? ', build #' + p.last_success.number : '') + '.' : 'I have not passed lately.')
+          + (p.last_failure && p.last_failure.when ? ' I last failed ' + p.last_failure.when + (p.last_failure.number != null ? ', build #' + p.last_failure.number : '') + '.' : ''));
+      }]);
+      if (r.tone === 'bad' || r.tone === 'warn') opts.push(['Call the doctor for you', function () { talkShow('Calling…'); callDoctor(key); }]);
+      opts.push(['Dance with me', function () { danceStart(key); }]);
+    } else if (kind === 'pod') {
       tech = r.tech && data.techs[r.tech];
       $('c3dTalkWho').textContent = r.name + '   ·   ' + (tech ? tech.label + '   ·   ' : '') + r.ns;
       talkShow(speech(key, ix, data.techs || {}));
@@ -2796,11 +3029,20 @@
       if (r.workload && /^(Deployment|StatefulSet|DaemonSet)$/.test(r.kind)) opts.push(['Restart all of ' + r.workload, act('restart', r, 'Restart every pod of ' + r.workload + ', one after another?', key), no]);
       opts.push(['Kill you', function () { weaponMenu(key, r, true); }, no || killWhy(r, ix)]);
       opts.push(['Dance with me', function () { danceStart(key); }]);
+    } else if (plat && PIPES) {
+      var lane = r.pods || [], fails = lane.filter(function (p) { return p.tone === 'bad'; }), runs = lane.filter(function (p) { return (p.pipe || {}).status === 'running'; });
+      $('c3dTalkWho').textContent = r.key + '   ·   lane';
+      talkShow('I am the lane ' + r.key + '. ' + plural(r.count, POD) + ' stand on me'
+        + (fails.length ? ', and ' + fails.map(function (p) { return p.name; }).join(', ') + (fails.length === 1 ? ' is' : ' are') + ' failing.' : ', and none of them is failing.')
+        + (runs.length ? ' ' + runs.map(function (p) { return p.name; }).join(', ') + (runs.length === 1 ? ' is' : ' are') + ' building right now.' : ''));
+      if (fails.length) opts.push(['Who is failing here?', function () {
+        talkShow(fails.map(function (p) { var f = (p.pipe || {}).failed; return p.name + (f ? ' broke at ' + f.stage + (f.step ? ' → ' + f.step : '') : ' failed'); }).join('. ') + '.');
+      }]);
     } else if (plat) {
       nd = r.node;
       $('c3dTalkWho').textContent = r.key + '   ·   machine';
       talkShow('I am ' + r.key + ', and I am ' + (nd.ready ? 'ready' : 'NOT ready') + (nd.schedulable ? '' : ', cordoned') + (nd.pressure.length ? ', under ' + nd.pressure.join(' and ') : '')
-        + '. ' + r.count + ' pod' + (r.count === 1 ? ' runs' : 's run') + ' on me' + (r.bad ? ', ' + r.bad + ' of them failing' : '') + '.'
+        + '. ' + plural(r.count, POD) + (r.count === 1 ? ' runs' : ' run') + ' on me' + (r.bad ? ', ' + r.bad + ' of them failing' : '') + '.'
         + (nd.cpu_pct != null ? ' I am using ' + nd.cpu_pct + '% of my CPU' + (nd.mem_pct != null ? ' and ' + nd.mem_pct + '% of my memory.' : '.') : ''));
       opts.push(['Describe yourself', ask('/clusters/describe.json', { kind: 'node', namespace: '', name: r.key }, 'This is everything Kubernetes says about me.', 'Kubernetes said nothing.')]);
       opts.push([nd.schedulable ? 'Stop new pods landing on you (cordon)' : 'Let pods land on you again (uncordon)', sendNode(nd.schedulable ? 'cordon' : 'uncordon', r), no]);
@@ -2949,7 +3191,7 @@
     var live = $('c3dLive'), s = Math.round((Date.now() - lastOk) / 1000);
     live.className = 'c3d-live on';
     live.textContent = 'live · read ' + (s < 2 ? 'just now' : s + 's ago')
-      + (data.truncated ? ' · ' + data.truncated + ' more pods not drawn' : '');
+      + (data.truncated ? ' · ' + data.truncated + ' more ' + POD + 's not drawn' : '');
   }
 
   /* ── hands ───────────────────────────────────────────────────────── */
@@ -3122,7 +3364,7 @@
       pick: { open: pickAt, close: pickClose, key: pickKey, aim: pickAim, scene: pickScene, on: function () { return picking; } } }, cityHook);
     return;
   }
-  if (fromCity) { $('c3dBack').href = '/clusters/city?at=' + encodeURIComponent(QS.get('cluster') || ''); $('c3dBack').textContent = '\u2190 The city'; }
+  if (fromCity) { $('c3dBack').href = '/clusters/city?at=' + encodeURIComponent(PIPES ? 'ci:' + (QS.get('conn') || '') : QS.get('cluster') || ''); $('c3dBack').textContent = '\u2190 The city'; }
   resize(); legend(); poll(false); requestAnimationFrame(frame);
   // for the test that drives the page, and for nobody else
   window.__c3d = { state: function () { return { pods: data ? data.pods.length : -1, items: Object.keys(items).length, drawn: list.length, sel: selKey, cam: cam, fit: fit,

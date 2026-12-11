@@ -1,0 +1,201 @@
+{% extends "base.html" %}
+{% block crumbs %}<a href="/pam">Privileged Access</a> <span class="sep">/</span>
+  <b>Import from Boundary</b>{% endblock %}
+{% block content %}
+{#- Two steps on one page: choose or paste Boundary's JSON, then read the
+    preview and import. Everything shown here came out of an uploaded file, so
+    every value is autoescaped and nothing is marked safe. The preview's hidden
+    `payload` is the upload cut down by boundary_import.compact -- the import
+    re-plans from it rather than trusting the rows on the page. -#}
+<style>
+  .bi-cmd { font-family:var(--mono); font-size:12px; background:var(--panel2);
+    border-radius:6px; padding:8px 10px; overflow-x:auto; white-space:pre;
+    margin:6px 0 0; }
+  .bi-form { display:grid; gap:14px; }
+  .bi-form textarea { width:100%; box-sizing:border-box; font-family:var(--mono);
+    font-size:12px; }
+  .bi-place { display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:12px; }
+  .bi-place label { font-size:12px; color:var(--muted); font-weight:600;
+    display:block; margin-bottom:4px; }
+  .bi-place select, .bi-place input { width:100%; box-sizing:border-box; }
+  @media (max-width:720px) { .bi-place { grid-template-columns:minmax(0,1fr); } }
+  .bi-why { font-size:12px; color:var(--muted); }
+  .bi-addr { font-family:var(--mono); font-size:12px; word-break:break-all; }
+  .bi-id { font-family:var(--mono); font-size:11.5px; color:var(--muted);
+    margin-top:2px; word-break:break-all; }
+  table.bi-table { table-layout:fixed; }
+  table.bi-table td { white-space:normal; word-break:break-word; vertical-align:top; }
+  /* On a phone each row becomes a stacked block: a sideways-scrolling table
+     put "What happens" off the screen, which is the column that matters. */
+  @media (max-width:640px) {
+    table.bi-table, .bi-table tbody, .bi-table tr, .bi-table td { display:block;
+      width:auto; }
+    .bi-table thead { display:none; }
+    .bi-table tr { border-bottom:1px solid var(--hairline); padding:8px 0; }
+    table.bi-table td { border:0; padding:3px 14px; }
+    .bi-table td:empty { display:none; }
+  }
+</style>
+
+<div class="page-head"><div>
+  <h1>Import from Boundary</h1>
+  <p class="sub">Bring HashiCorp Boundary targets into Privileged Access from
+    the CLI's JSON output. No connection to Boundary, and no credentials: every
+    imported target arrives without one and asks for it.</p>
+</div>
+<div><a class="btn btn-ghost" href="/pam?sec=targets" style="white-space:nowrap;">Back to targets</a></div></div>
+
+{% if err %}<div class="flash err" role="alert">⚠ {{ err }}</div>{% endif %}
+{% if why_no_add %}<div class="flash">Read-only — {{ why_no_add }}.</div>{% endif %}
+
+{% if not preview %}
+<div class="card"><div class="card-b">
+  <p style="margin:0 0 4px;"><b>1. Export from Boundary</b>, signed in to the
+    CLI as somebody who can list targets:</p>
+  <div class="bi-cmd">boundary targets list -recursive -format json &gt; targets.json</div>
+  <p class="bi-why" style="margin:8px 0 0;">Targets that use host sets instead of
+    an address also need their hosts, once per static host catalog:</p>
+  <div class="bi-cmd">boundary host-catalogs list -recursive -format json
+boundary host-sets list -host-catalog-id hcst_… -format json &gt; host-sets.json
+boundary hosts list -host-catalog-id hcst_… -format json &gt; hosts.json</div>
+  <p class="bi-why" style="margin:8px 0 0;">Optional, for organisation names in
+    the tags: <code>boundary scopes list -recursive -format json</code>.
+    Credential stores and credentials are never read, even when included.</p>
+</div></div>
+
+<form method="post" action="/pam/import/preview" enctype="multipart/form-data"
+      class="card" style="margin-top:14px;">
+  <div class="card-b">
+    <fieldset style="border:0;margin:0;padding:0;min-width:0;"{% if why_no_add %} disabled{% endif %}>
+    <div class="bi-form">
+      <div>
+        <label for="biFile" style="font-weight:600;font-size:13px;">2. Choose the JSON files</label>
+        <div style="margin-top:6px;"><input type="file" id="biFile" name="file"
+          accept=".json,application/json" multiple></div>
+        <div class="bi-why" style="margin-top:4px;">One or several files, up to
+          {{ max_mb }} MB together.</div>
+      </div>
+      <div>
+        <label for="biJson" style="font-weight:600;font-size:13px;">or paste them</label>
+        {#- data-nosave: a few megabytes of somebody's estate does not belong
+            in sessionStorage; see static/retry.js. -#}
+        <textarea id="biJson" name="json" rows="10" spellcheck="false" data-nosave
+          style="margin-top:6px;"
+          placeholder='{"status_code": 200, "items": [ { "id": "ttcp_…", "type": "tcp", … } ]}'>{{ pasted }}</textarea>
+        <div class="bi-why" style="margin-top:4px;">Several outputs may be pasted
+          one after another.</div>
+      </div>
+      <div><button class="btn" type="submit">Preview</button>
+        <span class="bi-why" style="margin-left:8px;">Nothing is created until
+          you import from the preview.</span></div>
+    </div>
+    </fieldset>
+  </div>
+</form>
+
+{% else %}
+{% set p = preview %}
+<div class="ex-tiles">
+  <div class="ex-tile {{ 'quiet' if not p.create }}"><span class="ico">{{ glyph("plus", 17) }}</span>
+    <span><span class="big">{{ p.create }}</span><span class="cap">to create</span>
+      <span class="sub">new targets, without a credential</span></span></div>
+  <div class="ex-tile {{ 'quiet' if not p.duplicate }}"><span class="ico">{{ glyph("layers", 17) }}</span>
+    <span><span class="big">{{ p.duplicate }}</span><span class="cap">duplicate{{ 's' if p.duplicate != 1 }}</span>
+      <span class="sub">same address, port and protocol</span></span></div>
+  <div class="ex-tile {{ 'quiet' if not p.skip }}"><span class="ico">{{ glyph("filter", 17) }}</span>
+    <span><span class="big">{{ p.skip }}</span><span class="cap">skipped</span>
+      <span class="sub">each with its reason</span></span></div>
+  <div class="ex-tile {{ 'quiet' if not p.credentials_dropped }}"><span class="ico">{{ glyph("key-round", 17) }}</span>
+    <span><span class="big">{{ p.credentials_dropped }}</span><span class="cap">credential reference{{ 's' if p.credentials_dropped != 1 }}</span>
+      <span class="sub">left behind — never imported</span></span></div>
+</div>
+<p class="bi-why">Read {{ p.targets_read }} target{{ 's' if p.targets_read != 1 }},
+  {{ p.host_sets_read }} host set{{ 's' if p.host_sets_read != 1 }} and
+  {{ p.hosts_read }} host{{ 's' if p.hosts_read != 1 }}{% if p.unknown %};
+  {{ p.unknown }} other item{{ 's' if p.unknown != 1 }} not recognised and ignored{% endif %}.
+  {% if p.over_cap %}Only the first {{ max_rows }} are imported at once; import
+  the rest afterwards.{% endif %}</p>
+
+<form method="post" action="/pam/import/run" class="card">
+  <input type="hidden" name="payload" value="{{ payload }}">
+  <div class="card-b">
+    <fieldset style="border:0;margin:0;padding:0;min-width:0;"{% if why_no_add %} disabled{% endif %}>
+    <div class="bi-place">
+      <div><label for="biPid">project</label>
+        <select name="pid" id="biPid">
+          <option value="">— none —</option>
+          {% for po in place_options %}
+          <option value="{{ po.id }}" {% if fields.pid == po.id %}selected{% endif %}>{{ po.name }}</option>
+          {% endfor %}
+        </select></div>
+      <div><label for="biRgid">region</label>
+        <select name="rgid" id="biRgid">
+          <option value="">— region —</option>
+          {% for po in place_options %}{% for r in po.regions %}
+          <option value="{{ r.id }}" data-proj="{{ po.id }}" {% if fields.rgid == r.id %}selected{% endif %}>{{ r.name }}</option>
+          {% endfor %}{% endfor %}
+        </select>
+        <div class="sec-note" id="biRgidNote" style="margin-top:3px;"></div></div>
+      <div><label for="biEnv">environment</label>
+        <input type="text" name="env" id="biEnv" list="biEnvs" value="{{ fields.env or '' }}"
+               placeholder="production, staging, dev…" autocomplete="off" spellcheck="false">
+        <datalist id="biEnvs">{% for e in env_suggest %}<option value="{{ e }}">{% endfor %}</datalist></div>
+    </div>
+    <p class="bi-why" style="margin:8px 0 0;">Applied to every target imported
+      now. Boundary's organisation and project go in each target's tags
+      (<code>boundary</code> and <code>boundary:org/project</code>), so they stay
+      searchable in the catalogue.</p>
+    </fieldset>
+  </div>
+  <div class="card-b" style="padding:0 0 6px;overflow-x:auto;">
+    {#- Four columns, every cell allowed to wrap: with a column each for
+        scope, protocol and address the table measured 1942px inside a
+        1122px card at 1440 wide, and the column scrolled out of sight was
+        "What happens" -- the one the page exists to show. -#}
+    <table class="jenkins bi-table">
+      <thead><tr>
+        <th style="width:34px;"></th>
+        <th style="width:34%;">Boundary target</th>
+        <th style="width:30%;">EnvMap target</th>
+        <th>What happens</th>
+      </tr></thead>
+      <tbody>
+      {% for r in p.rows %}
+      <tr>
+        <td>{% if r.action == 'create' %}<input type="checkbox" name="pick"
+          value="{{ r.key }}" checked aria-label="import {{ r.name }}">{% endif %}</td>
+        <td><b>{{ r.source_name }}</b>
+          <div class="bi-id">{{ r.source_id }}{% if r.host_id %} · {{ r.host_id }}{% endif %} · {{ r.boundary_type }}</div>
+          {% if r.scope %}<div class="bi-why">{{ r.scope }}</div>{% endif %}</td>
+        <td>{% if r.name %}<b>{{ r.name }}</b>{% endif %}
+          {% if r.proto_label or r.address %}<div style="margin-top:3px;">
+            {% if r.proto_label %}<span class="badge">{{ r.proto_label }}</span>{% endif %}
+            {% if r.address %}<span class="bi-addr">{{ r.address }}:{{ r.port }}</span>{% endif %}</div>{% endif %}
+          {% if not r.name and not r.address %}<span class="hint">—</span>{% endif %}</td>
+        <td>
+          {% if r.action == 'create' %}<span class="sv sv-clean">create</span>
+          {% elif r.action == 'duplicate' %}<span class="sv sv-medium">duplicate</span>
+          {% else %}<span class="sv sv-info">skip</span>{% endif %}
+          {% if r.reason %}<div class="bi-why" style="margin-top:3px;">{{ r.reason }}{% if r.dup_id %} — <a href="/pam?sec=targets&amp;focus={{ r.dup_id | urlencode }}">open it</a>{% endif %}</div>{% endif %}
+          {% if r.action == 'create' %}<div class="bi-why" style="margin-top:3px;">{% if r.note %}{{ r.note }} · {% endif %}no credential{% if r.creds %} (Boundary had {{ r.creds }}){% endif %}</div>{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="card-b" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+    {% if p.create and not why_no_add %}
+    <button class="btn" type="submit">Import the ticked targets</button>
+    {% else %}<button class="btn" type="button" disabled
+      title="{{ why_no_add or 'nothing here to create' }}">Import the ticked targets</button>{% endif %}
+    <a class="btn btn-ghost" href="/pam/import">Start again</a>
+    <span class="bi-why">Each import is written to the audit log, one line per target.</span>
+  </div>
+</form>
+<script nonce="{{ csp_nonce() }}">
+  if (window.placeSync) window.placeSync(document.getElementById('biPid'),
+    document.getElementById('biRgid'), document.getElementById('biRgidNote'));
+</script>
+{% endif %}
+{% endblock %}

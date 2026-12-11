@@ -1,0 +1,24 @@
+[
+  {
+    "id": "hst_app0000001",
+    "host_catalog_id": "hcst_shopcat01",
+    "scope": {"id": "p_shop0001", "type": "project", "name": "shop-prod", "parent_scope_id": "o_acme00001"},
+    "name": "app-01",
+    "type": "static",
+    "version": 1,
+    "host_set_ids": ["hsst_appset001"],
+    "attributes": {"address": "10.20.1.21"},
+    "authorized_actions": ["read", "update", "delete"]
+  },
+  {
+    "id": "hst_app0000002",
+    "host_catalog_id": "hcst_shopcat01",
+    "scope": {"id": "p_shop0001", "type": "project", "name": "shop-prod", "parent_scope_id": "o_acme00001"},
+    "name": "app-02",
+    "type": "static",
+    "version": 1,
+    "host_set_ids": ["hsst_appset001"],
+    "attributes": {"address": "app-02.shop.internal"},
+    "authorized_actions": ["read", "update", "delete"]
+  }
+]

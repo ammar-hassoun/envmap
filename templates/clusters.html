@@ -2458,6 +2458,116 @@ function presetChanged(v) {
   {% endif %}
 </div>
 
+{# ── Upgrades: the end-of-life and upgrade radar (app/eolradar.py) ──
+   Every check states one of three things, and "could not check" is never
+   drawn as clear: a token that may not list Ingresses has not shown that no
+   Ingress uses nginx annotations. Laid out as stacked blocks, not a table,
+   because a finding's object, detail and fix must stay readable at 375px. #}
+{% elif tab == 'upgrades' %}
+{% set er = eol %}
+<div class="card" id="eol">
+  <div class="card-h" style="flex-wrap:wrap;gap:8px;">
+    <b style="font-size:14.5px;">Upgrade and end-of-life radar</b>
+    <span class="sv sv-clean">read-only</span>
+    {% if er and er.version %}<span class="hint">running {{ er.version }}
+      · next minor v1.{{ er.next }}</span>{% endif %}
+    <span style="flex:1"></span>
+    <a class="btn btn-ghost" style="padding:4px 12px;font-size:11.5px;"
+       href="{{ qbase }}&tab=upgrades&refresh=1">↻ Re-run</a>
+  </div>
+  {% if er %}
+  <div class="card-b">
+    {% if er.error %}
+    <div class="flash err" style="margin-bottom:10px;">⚠ could not read this
+      cluster: {{ er.error }} — every check below says "could not check".</div>
+    {% endif %}
+    <div class="eol-tally">
+      <span class="sv {{ 'sv-high' if er.counts.found else 'sv-info zero' }}">{{ er.counts.found }} found</span>
+      <span class="sv {{ 'sv-medium' if er.counts.unknown else 'sv-info zero' }}">{{ er.counts.unknown }} could not check</span>
+      <span class="sv sv-clean">{{ er.counts.clean }} clear</span>
+      <span class="hint">checked {{ er.at }}{% if er.age %} ({{ (er.age // 60) }} min ago){% endif %}
+        · dates checked {{ er.checked }}</span>
+    </div>
+  </div>
+  {% for c in er.checks %}
+  <div class="card-b eol-check eol-{{ c.status }}" id="eol-{{ c.key }}">
+    <div class="eol-head">
+      {% if c.status == 'found' %}
+      <span class="sv sv-{{ c.severity }}">{{ c.count }} found · {{ c.severity }}</span>
+      {% elif c.status == 'unknown' %}
+      <span class="sv sv-medium">could not check</span>
+      {% else %}
+      <span class="sv sv-clean">clear</span>
+      {% if c.note %}<span class="sv sv-info">partly checked</span>{% endif %}
+      {% endif %}
+      <b>{{ c.title }}</b>
+      <span class="hint">{{ c.date }}</span>
+    </div>
+    <div class="sec-note eol-why">{{ c.reason }}</div>
+    {% if c.note %}
+    <div class="sec-note eol-gap">⚠ {{ c.note }}</div>
+    {% endif %}
+    {% if c['items'] %}
+    <ul class="eol-items">
+      {% for i in c['items'] %}
+      <li><span class="sv sv-{{ i.severity }}">{{ i.severity }}</span>
+        <b class="brk">{{ i.object }}</b>
+        <span class="brk">{{ i.detail }}</span></li>
+      {% endfor %}
+    </ul>
+    {% if c.count > c['items']|length %}
+    <div class="hint">showing {{ c['items']|length }} of {{ c.count }}</div>
+    {% endif %}
+    {% endif %}
+    {% if c.status != 'clear' %}
+    <div class="sec-note fixit">→ {{ c.fix }}</div>
+    {% endif %}
+    <div class="eol-links">
+      {% for label, url in c.links %}
+      <a href="{{ url }}" target="_blank" rel="noopener noreferrer">{{ label }} ↗</a>
+      {% endfor %}
+    </div>
+  </div>
+  {% endfor %}
+  <div class="card-b" style="border-top:1px solid var(--line);">
+    <details class="adv">
+      <summary>Where does this come from?</summary>
+      <div class="sec-note" style="margin-top:9px;line-height:1.7;">
+        Nothing is installed in the cluster and nothing is changed. These reads
+        run with this cluster's own kubeconfig, at most once every ten minutes
+        (a Re-run reads again at once). Run any of them yourself:
+        <ul class="eol-reads">
+          {% for cmd, why in eol_reads %}
+          <li><code>{{ cmd }}</code> — {{ why }}</li>
+          {% endfor %}
+        </ul>
+        The API does not report a node's cgroup version. A node counts as
+        cgroup v2 only on evidence: a running 1.35+ kubelet (which refuses v1
+        by default) or an OS image whose default is known. Anything else is
+        "could not check".
+      </div>
+    </details>
+  </div>
+  {% endif %}
+</div>
+<style>
+  .eol-tally { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+  .eol-check { border-top:1px solid var(--line); }
+  .eol-head { display:flex; flex-wrap:wrap; align-items:center; gap:8px;
+    font-size:13.5px; }
+  .eol-why, .eol-gap, .eol-check .fixit { margin-top:6px; overflow-wrap:anywhere; }
+  .eol-gap { color:var(--warn-ink); }
+  .eol-items { list-style:none; margin:8px 0 0; padding:0; }
+  .eol-items li { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 8px;
+    padding:5px 0; border-bottom:1px dashed var(--line); font-size:12.5px; }
+  .eol-items li:last-child { border-bottom:0; }
+  .eol-items .brk { overflow-wrap:anywhere; min-width:0; }
+  .eol-links { display:flex; flex-wrap:wrap; gap:4px 14px; margin-top:7px;
+    font-size:12px; }
+  .eol-reads { margin:6px 0; padding-left:18px; }
+  .eol-reads code { overflow-wrap:anywhere; }
+</style>
+
 {# ── Shell: a kubectl console ── #}
 {% elif tab == 'shell' %}
 {# ── kubectl shell ──────────────────────────────────────────────

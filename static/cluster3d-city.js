@@ -62,6 +62,7 @@
      line is whatever leaves the fewest parks in a city about as deep as it is
      wide. The gate is at the south end, where you arrive. */
   var LOT = 22, ROAD = 10, PITCH = LOT + ROAD;
+  var BRIDGE = 34;         // how far the pipeline district stands out across the water
   /* A building is a Kubernetes cluster, built the way one is put together:
      a base that is its control plane, with the one door in (its API); a deck
      for each machine, stacked on a spine; the pods standing on the decks; and
@@ -111,7 +112,22 @@
     });
     for (i = 0; i <= best.cols; i++) xs.push(x0 + (i - 0.5) * PITCH);
     for (i = 0; i <= best.rows; i++) zs.push(-depth / 2 - ROAD / 2 + i * PITCH);
-    return { cols: best.cols, rows: best.rows, lots: lots, parks: pk, xs: xs, zs: zs, w: best.cols * PITCH, d: depth,
+    /* Across the bridge, north of the last street: the pipeline district, a
+       building for each CI connection (app/pipescene.py), on its own island.
+       Its lots are lots like any other, so doors, the crowd at a failing one
+       and the way back from inside work as they do for a cluster. */
+    var pipes = d.pipelines || [], isle = null;
+    if (pipes.length) {
+      var pc = Math.min(pipes.length, 4), pr = Math.ceil(pipes.length / pc), south = -depth / 2 - ROAD / 2 - BRIDGE;
+      var px0 = -((pc - 1) / 2) * PITCH;
+      pipes.forEach(function (b, k) {
+        var s2 = shape(b), qx = px0 + (k % pc) * PITCH, qz = south - ROAD / 2 - LOT / 2 - Math.floor(k / pc) * PITCH;
+        lots.push({ cid: b.cid, b: b, di: 0, ci: true, x: qx, z: qz, row: -1 - Math.floor(k / pc), w: s2.w, h: s2.h, decks: s2.decks, dark: s2.dark,
+          bz: qz - 1.5, dz: qz - 1.5 + s2.w / 2, sz: qz + LOT / 2 + ROAD / 2, seed: hash(b.cid) / 100003 });
+      });
+      isle = { x0: px0 - LOT / 2 - ROAD, x1: px0 + (pc - 1) * PITCH + LOT / 2 + ROAD, z1: south, z0: south - pr * PITCH - ROAD, bridge: { z0: south, z1: -depth / 2 - ROAD / 2 } };
+    }
+    return { cols: best.cols, rows: best.rows, lots: lots, parks: pk, xs: xs, zs: zs, w: best.cols * PITCH, d: depth, isle: isle,
       heads: best.heads.map(function (h) { var q = at(h); return { pid: h.pid, name: h.name, di: h.di, n: h.n, x: q.x - LOT / 2, z: q.z - LOT / 2 }; }),
       gate: { x: 0, z: depth / 2 + ROAD + 6 } };
   }
@@ -125,10 +141,23 @@
   }
   /* What a failing pod carries outside: its own reason, shouted. */
   var SHOUT = { CrashLoopBackOff: 'I KEEP FALLING OVER', OOMKilled: 'MORE MEMORY!', ImagePullBackOff: 'WHERE IS MY IMAGE?', ErrImagePull: 'WHERE IS MY IMAGE?',
-    Pending: 'NO ROOM FOR ME', CreateContainerConfigError: 'MY CONFIG IS MISSING', Error: 'I STOPPED WITH AN ERROR', Evicted: 'THEY PUT ME OUT', Unknown: 'NOBODY KNOWS HOW I AM', Running: 'UP, BUT NOT READY', Failed: 'I FAILED' };
+    Pending: 'NO ROOM FOR ME', CreateContainerConfigError: 'MY CONFIG IS MISSING', Error: 'I STOPPED WITH AN ERROR', Evicted: 'THEY PUT ME OUT', Unknown: 'NOBODY KNOWS HOW I AM', Running: 'UP, BUT NOT READY', Failed: 'I FAILED',
+    failed: 'MY BUILD IS RED' };
   function placard(p) { return SHOUT[p.status] || String(p.status || 'NOT WELL').toUpperCase(); }
   function plea(p) {
     return 'I am ' + p.name + ' in ' + p.ns + ': ' + (p.status || 'not well') + (p.restarts ? ', restarted ' + plural(p.restarts, 'time') : '') + '. Go in and help us.';
+  }
+  /* The ring sign on a works' roof: its pipelines as the stages of one
+     pipeline, in the share they stand in. Red rings last for the failing
+     (at least one when any fails), amber before them for those running or
+     waiting, green for the rest; all blue while it has not been read. */
+  function rings(b, n) {
+    var out = [], nb, na, i;
+    if (b.state === 'reading' || !b.pods) { for (i = 0; i < n; i++) out.push('read'); return out; }
+    nb = b.pods.bad ? clamp(Math.round(b.pods.bad / b.pods.total * n), 1, n) : 0;
+    na = b.pods.pending ? clamp(Math.round(b.pods.pending / b.pods.total * n), 1, n - nb) : 0;
+    for (i = 0; i < n; i++) out.push(i >= n - nb ? 'bad' : i >= n - nb - na ? 'warn' : 'ok');
+    return out;
   }
   function sick(b) { return b.state === 'bad'; }
   function unready(b) { return b.nodes ? b.nodes.total - b.nodes.ready : 0; }
@@ -136,6 +165,10 @@
   function needy(bs) {
     return bs.filter(sick).sort(function (a, b) { return b.pods.bad - a.pods.bad || unready(b) - unready(a) || (a.name < b.name ? -1 : 1); });
   }
+  /* Every building that can ask for help: the clusters, and the CI systems
+     across the bridge, whose failing ones are pipelines rather than pods. */
+  function all(d) { return (d.buildings || []).concat(d.pipelines || []); }
+  function unit(b) { return b.kind === 'ci' ? 'pipeline' : 'pod'; }
   /* How busy the city is: the mean of what each cluster that answered says of
      its own CPU. null when none has said, which is not the same as idle. */
   function load(bs) {
@@ -149,9 +182,9 @@
      is still unread or silent. */
   function headlines(d) {
     var bs = d.buildings || [], out = [], down = bs.filter(function (b) { return b.state === 'down'; }), reading = bs.filter(function (b) { return b.state === 'reading'; });
-    needy(bs).forEach(function (b) {
-      var u = unready(b), top = b.problems[0];
-      out.push((b.prod ? 'PRODUCTION · ' : '') + b.name + ': ' + (b.pods.bad ? b.pods.bad + ' of ' + plural(b.pods.total, 'pod') + ' failing' : 'every pod running')
+    needy(all(d)).forEach(function (b) {
+      var u = b.kind === 'ci' ? 0 : unready(b), top = b.problems[0];
+      out.push((b.prod ? 'PRODUCTION · ' : '') + b.name + ': ' + (b.pods.bad ? b.pods.bad + ' of ' + plural(b.pods.total, unit(b)) + ' failing' : 'every pod running')
         + (u ? ', ' + plural(u, 'machine') + ' not ready' : ''));
       if (top) out.push(b.name + ' · ' + top.name + ': ' + (top.status || 'not well') + (top.restarts ? ', ' + plural(top.restarts, 'restart') : ''));
     });
@@ -163,7 +196,7 @@
   }
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { plan: plan, lay: lay, shape: shape, DECKS: DECKS, windows: windows, placard: placard, plea: plea, needy: needy, headlines: headlines, load: load, level: level, LOT: LOT, ROAD: ROAD, PITCH: PITCH };
+    module.exports = { plan: plan, lay: lay, shape: shape, DECKS: DECKS, windows: windows, placard: placard, plea: plea, needy: needy, all: all, rings: rings, headlines: headlines, load: load, level: level, LOT: LOT, ROAD: ROAD, PITCH: PITCH };
   }
   if (typeof window === 'undefined') return;
 
@@ -212,7 +245,7 @@
     function take(d) {
       var first = !data, same, L, s, bs;
       if (d.error) { lost = true; live('could not read the city: ' + d.error, true); if (first) K.veil('The city could not be read (' + d.error + '). Trying again…', true); return; }
-      bs = d.buildings || [];
+      bs = (d.buildings || []).concat(d.pipelines || []);
       same = P && P.lots.length === bs.length && bs.every(function (b) { return lots[b.cid]; });
       data = d; lastOk = Date.now(); lost = false;
       if (!same) {      // a cluster was added or removed: the streets are laid again, and what stood keeps its height
@@ -380,7 +413,7 @@
       for (key in lots) { L = lots[key]; d = Math.hypot(you.x - L.x, you.z - (L.dz + 2)); if (d < (beside ? beside.d : BESIDE)) beside = { L: L, d: d }; }
       beside = beside && beside.L;
       var lim = P.w / 2 + 26, lz = P.d / 2 + 40;
-      you.x = clamp(you.x, -lim, lim); you.z = clamp(you.z, -lz, lz);
+      you.x = clamp(you.x, -lim, lim); you.z = clamp(you.z, P.isle ? Math.min(-lz, P.isle.z0 - 6) : -lz, lz);
     }
     function enter(L) {
       if (going || trip) return;
@@ -388,7 +421,8 @@
       keys = {}; stage.classList.add('going'); fade.classList.add('on'); K.sfx('whoosh');
       if (K.locked()) document.exitPointerLock();
       setTimeout(function () {
-        location.href = '/clusters/3d?project=' + encodeURIComponent(L.b.pid) + '&cluster=' + encodeURIComponent(L.cid) + '&from=city';
+        location.href = L.ci ? '/pipelines/3d?conn=' + encodeURIComponent(L.b.id) + '&from=city'
+          : '/clusters/3d?project=' + encodeURIComponent(L.b.pid) + '&cluster=' + encodeURIComponent(L.cid) + '&from=city';
       }, 520);
     }
     /* A conversation with an expert. It is held in the same panel a pod's is,
@@ -463,13 +497,13 @@
     /* The taxi takes you to whoever needs help most, and to the next one on
        the next call. With nobody in trouble it has nowhere urgent to go. */
     function taxi() {
-      var list = needy(data.buildings), now = performance.now() / 1000, b, L;
+      var list = needy(all(data)), now = performance.now() / 1000, b, L;
       if (trip || going) return;
       if (!list.length) { toast(data.totals.reading ? 'The taxi is waiting: the city is still being read' : 'The taxi has nowhere urgent to take you: no building is asking for help'); return; }
       b = list[taxiAt++ % list.length]; L = lots[b.cid];
       trip = { x0: you.x, z0: you.z, x1: L.x + 5.2, z1: L.dz + 5.6, at: now, name: b.name, high: 0, dur: 0, pitch: goal.pitch };
       trip.dur = clamp(Math.hypot(trip.x1 - trip.x0, trip.z1 - trip.z0) / 55, 1.4, 4); trip.high = clamp(Math.hypot(trip.x1 - trip.x0, trip.z1 - trip.z0) * 0.35, 6, 54);
-      you.riding = false; K.sfx('whoosh'); toast('Taxi! To ' + b.name + ': ' + plural(b.pods.bad, 'pod') + ' failing');
+      you.riding = false; K.sfx('whoosh'); toast('Taxi! To ' + b.name + ': ' + plural(b.pods.bad, unit(b)) + ' failing');
     }
     /* The camera stays outside the walls: where a building stands between it
        and you, it comes in to just this side of it. */
@@ -532,6 +566,29 @@
         }
       });
       if (!K.hall) P.parks.forEach(function (o) { if (Math.hypot(o.x - you.x, o.z - you.z) < 95) chip(o, t); });      // in a hall a rack block stands there instead
+      isleDraw(t);
+    }
+    /* The pipeline district: an island of its own north of the last street,
+       and the bridge across to it, lit along both sides, with a gate that says
+       where it goes. Packets of light cross it the way builds cross a pipeline. */
+    var PIPEC = [1.0, 0.62, 0.18];
+    function isleDraw(t) {
+      var I = P.isle, B, len, mid, i, k, f;
+      if (!I) return;
+      B = I.bridge; len = B.z1 - B.z0; mid = (B.z0 + B.z1) / 2;
+      slab((I.x0 + I.x1) / 2, -0.3, (I.z0 + I.z1) / 2, I.x1 - I.x0, 0.6, I.z1 - I.z0, ASPHALT, 0.05);
+      light((I.x0 + I.x1) / 2, 0.02, I.z1 - 0.3, I.x1 - I.x0, 0.06, 0.24, PIPEC, 0.9);      // its shore
+      slab(0, 0.05, mid, 9, 0.5, len + 2, [0.12, 0.14, 0.2], 0.3);                           // the deck
+      for (k = -1; k <= 1; k += 2) {
+        light(k * 4.4, 0.9, mid, 0.16, 0.16, len + 2, PIPEC, 0.8);                           // the rails, lit
+        for (i = 0; i <= 6; i++) metal(k * 4.4, 0.45, B.z0 + i * len / 6, 0.2, 0.9, 0.2, [0.3, 0.34, 0.45], 0.1);
+      }
+      for (i = 0; i < 4; i++) {
+        f = calm ? i / 4 : (t * 0.22 + i / 4) % 1;
+        light(0, 0.45, B.z1 - f * len, 0.7, 0.3, 1.1, i % 3 ? K.TONEF.ok : PIPEC, 1.1);       // builds crossing
+      }
+      metal(-4.6, 4.2, B.z0 - 1, 0.5, 8.4, 0.5, [0.25, 0.28, 0.38], 0.2); metal(4.6, 4.2, B.z0 - 1, 0.5, 8.4, 0.5, [0.25, 0.28, 0.38], 0.2);
+      light(0, 8.3, B.z0 - 1, 9.7, 0.6, 0.6, PIPEC, 0.9);                                    // the gate over the far end
     }
     /* Which window is which: the same windows are lit on every visit, and the
        wall with the door is filled first, so a failing pod shows where you
@@ -551,7 +608,88 @@
       for (i = 0; i < 14; i++) { a = a0 + i * TAU / 14; at(-Math.sin(a) * R * 0.8, Math.cos(a) * R * 0.8, R * 0.4, R * 0.15, R * 0.17, a, rim); }
       K.solid(K.BALL, x, y, z, R * 0.44, R * 0.44, R * 0.3, c, glow, yaw, 0, 0);
     }
+    /* A CI system's building is a works, known for one at a glance and never
+       for a cluster: a factory hall under a sawtooth roof whose glass faces
+       the street, two stacks, a pipe out of its side, and on its roof the
+       sign every CI system draws, its stages as rings on one line ending in an
+       arrow, with the light running along it. The rings are its pipelines in
+       the share they stand in: red for failing, amber for running or waiting,
+       green for the rest, and the light stops at the first red one. Its
+       windows are its pipelines, red the failing ones, the way a cluster's
+       are its pods; its stacks smoke dark with embers while any fails. */
+    var STEELC = [0.26, 0.29, 0.36], ROOFC = [0.2, 0.22, 0.29], GLASSC = [1.0, 0.72, 0.36], VALVEC = [0.85, 0.22, 0.16];
+    function works(L, t, dt, e) {
+      var b = L.b, st = b.state, w = L.w, x = L.x, z = L.bz, hw = w / 2, sc = col(b), far = Math.hypot(x - you.x, z - you.z);
+      var reading = st === 'reading' || !b.pods, g0, H, i, j, u, c, cy, yaw, cs, sn, ox, px, pz, sh, n, nb, na, stop, slots, wn, tooth = w / 3, rise = 2.1, RR = 0.82, GAP = 2.0;
+      L.hh += (L.h - L.hh) * (calm ? 1 : Math.min(1, dt * 1.6)); g0 = L.hh / L.h; H = 5.6 * g0;
+      var pulse = calm ? 1 : 0.75 + 0.25 * Math.sin(t * (st === 'bad' ? 5 : 1.4) + L.seed * 9);
+      metal(x, H / 2, z, w, H, w, reading ? READC : STEELC, 0.08);                                   // the hall
+      light(x, H + 0.05, z + hw, w + 0.2, 0.12, 0.14, PIPEC, 0.55 * pulse); light(x, H + 0.05, z - hw, w + 0.2, 0.12, 0.14, PIPEC, 0.3);
+      light(x - hw, H + 0.05, z, 0.14, 0.12, w, PIPEC, 0.3); light(x + hw, H + 0.05, z, 0.14, 0.12, w, PIPEC, 0.3);
+      for (i = 0; i < 3; i++) {      // the sawtooth roof: three teeth, each rising to the street with its glass facing it
+        K.solid(K.BOX, x, H + rise / 2, z - hw + (i + 0.5) * tooth, w - 0.2, 0.14, Math.hypot(tooth, rise), ROOFC, 0, 0, -Math.atan2(rise, tooth), 0);
+        light(x, H + rise / 2, z - hw + (i + 1) * tooth - 0.05, w - 0.9, rise - 0.5, 0.07, reading ? READC : GLASSC, reading ? 0.08 : 0.1 + (st === 'bad' ? 0.08 * pulse : 0));
+        light(x, H + rise - 0.06, z - hw + (i + 1) * tooth - 0.05, w - 0.2, 0.08, 0.1, PIPEC, 0.5);
+      }
+      // the door, as every building's
+      light(x, 1.3, z + hw + 0.04, 1.9, 2.6, 0.1, sc, 0.45 + (L === near ? 0.5 : 0));
+      box(x, 1.25, z + hw + 0.1, 1.5, 2.3, 0.06, DARK); light(x, 2.75, z + hw + 0.5, 3.4, 0.14, 1.0, PIPEC, 0.6);
+      K.cube(x, 0.16, z + hw + 1.3, 2.2, 0.04, 2.4, sc, 0, 0, 0, 0.9, 1);
+      K.glo(x, 1.4, z + hw + 0.5, 3.2, sc, 0.35 * pulse);
+      // a pipe out of its side, down into the ground, with its valve
+      px = x + hw + 0.7; pz = z + hw * 0.35;
+      K.solid(K.SOFT, x + hw + 0.35, 2.7 * g0, pz, 0.8, 0.46, 0.46, STEELC, 0, 0, 0, 0);
+      K.solid(K.SOFT, px, 1.45 * g0, pz, 0.46, 2.9 * g0, 0.46, STEELC, 0, 0, 0, 0);
+      for (i = 0; i < 2; i++) metal(px, (0.6 + i * 1.7) * g0, pz, 0.62, 0.12, 0.62, STEELC, 0);
+      for (i = 0; i < 8; i++) { u = i * TAU / 8 + (calm ? 0 : t * 0.4); box(px + 0.3, 2.0 * g0 + Math.cos(u) * 0.38, pz + Math.sin(u) * 0.38, 0.08, 0.16, 0.16, VALVEC, 0.1); }
+      if (st === 'reading') light(x, (calm ? 0.5 : 0.5 + 0.5 * Math.sin(t * 1.1 + L.seed * 6)) * H, z, w + 0.4, 0.1, w + 0.4, READC, 1.2);      // being measured
+      // two stacks at its back, smoking dark with embers while a pipeline fails, white while all pass
+      sh = H + 7.5;
+      for (j = -1; j <= 1; j += 2) {
+        px = x + j * (hw - 1.0); pz = z - hw + 1.0;
+        K.solid(K.SOFT, px, sh / 2, pz, 1.25, sh, 1.25, STEELC, 0, 0, 0, 0);
+        for (i = 0; i < 4; i++) light(px, sh - 0.35 - i * 0.75, pz, 1.32, 0.34, 1.32, i % 2 ? WHITE : st === 'bad' ? BADC : PIPEC, i % 2 ? 0.25 : 0.55 * pulse);      // a stack's bands
+        if (far < 150 && !reading) for (n = 3 + Math.min(4, b.pods.pending), i = 0; i < n; i++) {
+          u = calm ? i / n : (t * 0.17 + i / n + (j + 1) * 0.31) % 1;
+          K.glo(px + u * 1.6 + Math.sin(i * 2.1 + t * 0.7) * 0.3, sh + 0.5 + u * 7.5, pz - u * 0.7, 1.0 + u * 3.4,
+            st === 'bad' ? (i % 3 ? [0.3, 0.28, 0.3] : [1.0, 0.42, 0.2]) : MIST, (1 - u) * (st === 'bad' ? 0.6 : 0.32));
+        }
+      }
+      // the sign on its roof: its pipelines as the stages of one pipeline, turned to whoever looks
+      cy = H + rise + 2.3; yaw = Math.atan2(e[0] - x, e[2] - z); cs = Math.cos(yaw); sn = Math.sin(yaw);
+      metal(x - 1.6 * cs, H + rise + 0.55, z + 1.6 * sn, 0.2, 2.2, 0.2, STEELC, 0); metal(x + 1.6 * cs, H + rise + 0.55, z - 1.6 * sn, 0.2, 2.2, 0.2, STEELC, 0);
+      n = 5; na = rings(b, n); nb = na.filter(function (r) { return r === 'bad'; }).length;
+      stop = nb ? n - nb : n - 1;
+      function at(o2, dy, sx, sy, sz, c2, glow, tip) { K.solid(K.BOX, x + o2 * cs, cy + dy, z - o2 * sn, sx, sy, sz, c2, glow, yaw, 0, tip || 0); }
+      at(0, 0, (n - 1) * GAP + 0.6, 0.2, 0.2, reading ? READC : STEELC, 0.1);                              // the line
+      at((n - 1) / 2 * GAP + 0.55, 0, 0.42, 0.42, 0.2, reading ? READC : PIPEC, 0.4, 0.7854);              // its arrow
+      for (i = 0; i < n; i++) {
+        c = { read: READC, bad: BADC, warn: WARNC, ok: OKC }[na[i]];
+        ox = (i - (n - 1) / 2) * GAP;
+        K.solid(K.BALL, x + ox * cs, cy, z - ox * sn, RR * 2, RR * 2, 0.34, c, reading ? 0.1 : na[i] === 'bad' ? 0.5 + 0.4 * pulse : 0.45, yaw, 0, 0);
+        K.solid(K.BALL, x + ox * cs, cy, z - ox * sn, RR * 1.15, RR * 1.15, 0.4, DARK, 0, yaw, 0, 0);
+      }
+      if (!reading && !calm) {      // the light runs along the line, as far as the first red ring
+        u = (t * 0.45 + L.seed) % 1; ox = (-(n - 1) / 2 + u * stop) * GAP;
+        K.glo(x + ox * cs, cy, z - ox * sn, 1.6, nb ? [1.0, 0.85, 0.5] : OKC, 0.9);
+      }
+      L.top = cy + RR + 0.2;
+      if (st !== 'reading') K.glo(x, cy, z, 7, nb ? BADC : PIPEC, 0.18 * pulse);
+      if (st === 'bad') K.beam(x, cy + RR, z, x, cy + 70, z, BADC, 0.5, 0.5, 0, 1, 0.8, 3, L.seed);
+      if (far > 100 || reading) return;
+      // its windows: one for each pipeline, as many as its walls hold, the failing ones red
+      slots = [];
+      for (j = 0; j < 2; j++) for (u = -hw + 0.8; u <= hw - 0.8 + 1e-6; u += 1.05) if (j || Math.abs(u) > 1.5) slots.push([x + u, (1.9 + j * 1.15) * g0, z + hw + 0.03, 0]);
+      for (j = 0; j < 2; j++) for (u = -hw + 0.9; u <= hw - 0.9 + 1e-6; u += 1.05) { slots.push([x - hw - 0.03, (1.9 + j * 1.15) * g0, z + u, 1]); slots.push([x + hw + 0.03, (1.9 + j * 1.15) * g0, z + u, 1]); }
+      wn = windows(b, slots.length);
+      for (i = 0; i < wn.lit; i++) {
+        u = i < wn.red ? (calm ? 0.8 : 0.4 + 0.7 * Math.abs(Math.sin(t * 3 + i))) : 0.1;
+        if (slots[i][3]) light(slots[i][0], slots[i][1], slots[i][2], 0.06, 0.62, 0.78, i < wn.red ? BADC : GLASSC, u);
+        else light(slots[i][0], slots[i][1], slots[i][2], 0.78, 0.62, 0.06, i < wn.red ? BADC : GLASSC, u);
+      }
+    }
     function building(L, t, dt, e) {
+      if (L.ci) { works(L, t, dt, e); return; }
       var b = L.b, st = b.state, w = L.w, x = L.x, z = L.bz, hw = w / 2, dc = DCOL[L.di % DCOL.length], sc = col(b), far = Math.hypot(x - you.x, z - you.z);
       var h, g0, i, f, j, k, n, wn, pulse, u, y, c, dw = w - 1.0, live, yb, dead, R, cy, wx, out, red;
       L.hh += (L.h - L.hh) * (calm ? 1 : Math.min(1, dt * 1.6)); h = L.hh; g0 = h / L.h;      // it rises to its height when it is first read
@@ -816,6 +954,7 @@
       for (i = 0; i < 34; i++) {
         a = i / 34 * TAU; r = far + rnd(i * 2.9) * 26; h0 = 12 + rnd(i * 4.3) * 36; x = Math.cos(a) * r; z = Math.sin(a) * r + 10;
         if (z > P.d / 2 + 20 && Math.abs(x) < 46) continue;      // the square looks out to open sky
+        if (P.isle && z < P.isle.z1 + 12 && x > P.isle.x0 - 14 && x < P.isle.x1 + 14) z = Math.min(z, P.isle.z0 - 44 - rnd(i * 2.9) * 30);      // and the pipeline district stands clear, the towers beyond it
         metal(x, h0 / 2, z, 9 + rnd(i) * 7, h0, 9 + rnd(i * 6) * 7, [0.18, 0.24, 0.42], 0.06);
         light(x, h0 * (0.35 + rnd(i * 8) * 0.4), z + (z < 0 ? 5.6 : -5.6), 3 + rnd(i * 9) * 3, 0.5, 0.1, [0.4, 0.55, 0.9], 0.02);
       }
@@ -858,7 +997,7 @@
         for (i = 0; i < 6; i++) box(pet.x + (i % 2 ? 0.24 : -0.24), 0.1, pet.z - 0.18 + Math.floor(i / 2) * 0.18, 0.16, 0.05, 0.04, DARK);
         K.glo(pet.x, 0.4, pet.z + 0.2, 0.4, [1.0, 0.9, 0.4], 0.6);
       }
-      if (has('radar') && !chat) { list = needy(data.buildings); if (list.length) { L = lots[list[0].cid]; K.beam(x, 0.12, z, L.x, 0.12, L.dz + 2, BADC, 0.6, 0.16, 0, 1, 1.6, 3, 0); } }
+      if (has('radar') && !chat) { list = needy(all(data)); if (list.length) { L = lots[list[0].cid]; K.beam(x, 0.12, z, L.x, 0.12, L.dz + 2, BADC, 0.6, 0.16, 0, 1, 1.6, 3, 0); } }
     }
     function world(t, dt) {
       var e = K.eye(), key, on = you.riding ? me.ride : 0, mv, cy2;
@@ -989,9 +1128,9 @@
       hl = news.length ? news[nk % news.length] : '';
       post('news', -15, 5.4, z + 0.3, 10, 4.6, [['THE CITY NEWS', K.HUDC.amber]].concat(wrap(hl, 30).map(function (l) { return [l, K.HUDC.ink]; })), { far: 120, plate: false, size: 12, scale: 0.4, fit: 9, must: true, own: GATE },
         { y: 9.3, w: 12, h: 6, feet: 0, story: hl, ticker: news, at: news.length ? nk % news.length : 0, of: news.length, beat: (t / 5) % 1, tone: tt.bad ? K.HUDC.red : tt.reading || tt.down ? '#8ab4ff' : K.HUDC.ok });
-      list = needy(data.buildings).slice(0, 4);
+      list = needy(all(data)).slice(0, 4);
       post('help', 15, 5.4, z + 0.3, 10, 4.6, [[list.length ? 'WHO NEEDS HELP' : data.totals.reading || data.totals.down ? 'NOT ALL KNOWN YET' : 'ALL IS WELL', list.length ? K.HUDC.red : data.totals.reading || data.totals.down ? '#8ab4ff' : K.HUDC.ok]]
-        .concat(list.length ? list.map(function (b) { return [b.name + ' · ' + b.pods.bad + ' failing' + (unready(b) ? ', ' + plural(unready(b), 'machine') + ' down' : ''), K.HUDC.ink]; })
+        .concat(list.length ? list.map(function (b) { return [b.name + ' · ' + b.pods.bad + (b.kind === 'ci' ? ' ' + plural(b.pods.bad, 'pipeline').replace(/^\d+ /, '') : '') + ' failing' + (b.kind !== 'ci' && unready(b) ? ', ' + plural(unready(b), 'machine') + ' down' : ''), K.HUDC.ink]; })
           : [[data.totals.reading ? plural(data.totals.reading, 'building') + ' being read' : data.totals.down ? plural(data.totals.down, 'cluster') + ' did not answer' : 'every pod in every cluster', K.HUDC.dim]]), { far: 120, plate: false, size: 12, scale: 0.4, fit: 9, must: true, own: GATE },
         { y: 9.3, w: 12, h: 6, feet: 0 });
       screens = lit;
@@ -1024,12 +1163,17 @@
       var u = unready(b), rows = b.state === 'bad' ? 3 : 2, has = b.cpu != null, bw = Math.min(430, W - 40), bh = 58 + rows * 17 + (has ? 26 : 0), x = W / 2 - bw / 2, y = H - bh - 96, yy, i, v, bx;
       var c = b.state === 'bad' ? K.HUDC.red : b.state === 'ok' ? K.HUDC.ok : b.state === 'down' ? '#8a93a8' : '#8ab4ff';
       g.globalAlpha = 1; g.fillStyle = 'rgba(5,7,11,.93)'; g.fillRect(x, y, bw, bh); g.fillStyle = c; g.fillRect(x, y, 4, bh);
-      K.ink('KUBERNETES CLUSTER', x + 18, y + 15, 9, K.HUDC.dim, 'left', 800, 1.6);
+      K.ink(b.kind === 'ci' ? 'PIPELINES · ' + String(b.provider || '').toUpperCase() : 'KUBERNETES CLUSTER', x + 18, y + 15, 9, K.HUDC.dim, 'left', 800, 1.6);
       K.ink(b.state === 'bad' ? 'NEEDS HELP' : b.state === 'ok' ? 'ALL WELL' : b.state === 'down' ? 'NO SIGNAL' : 'NOT READ YET', x + bw - 16, y + 15, 10, c, 'right', 800, 1.2);
       K.ink((b.prod ? '\u2605 ' : '') + b.name.toUpperCase(), x + 18, y + 37, 19, K.HUDC.ink, 'left', 900, 0.6);
       yy = y + 59;
+      if (b.kind === 'ci') {      // a CI system: its pipelines, in its lanes
+        K.ink(b.state === 'reading' ? 'EnvMap has not read these pipelines yet' : plural(b.pods.total, 'pipeline') + '  ·  ' + plural(b.nodes.total, 'lane') + (b.pods.pending ? '  ·  ' + b.pods.pending + ' running' : ''), x + 18, yy, 12, K.HUDC.ink, 'left', 600, 0.2);
+        if (b.state === 'bad') { yy += 17; K.ink(plural(b.pods.bad, 'pipeline') + ' failing', x + 18, yy, 12, K.HUDC.red, 'left', 800, 0.2); }
+      } else {
       K.ink(b.state === 'down' ? String(b.why).slice(0, 62) : b.state === 'reading' ? 'EnvMap has not read this cluster yet' : plural(b.pods.total, 'pod') + '  ·  ' + b.nodes.ready + ' of ' + plural(b.nodes.total, 'machine') + ' ready', x + 18, yy, 12, K.HUDC.ink, 'left', 600, 0.2);
       if (b.state === 'bad') { yy += 17; K.ink((b.pods.bad ? plural(b.pods.bad, 'pod') + ' failing' : '') + (b.pods.bad && u ? '  ·  ' : '') + (u ? plural(u, 'machine') + ' not ready' : ''), x + 18, yy, 12, K.HUDC.red, 'left', 800, 0.2); }
+      }
       if (has) for (yy += 22, i = 0; i < 2; i++) {      // CPU and memory in use, as the hub counts them
         v = i ? b.mem : b.cpu; if (v == null) continue; bx = x + 18 + i * (bw / 2 - 8);
         K.ink((i ? 'RAM' : 'CPU') + (b.cpu_src === 'live' ? '' : ' ASKED'), bx, yy, 9, K.HUDC.dim, 'left', 800, 1.2);
@@ -1040,7 +1184,7 @@
       K.ink(reach ? 'E   ENTER' : 'WALK UP TO THE DOOR', x + bw / 2, y + bh - 13, 10, reach ? K.HUDC.amber : K.HUDC.dim, 'center', 800, 1.6);
     }
     function hud(t) {
-      var S = K.size(), W = S.W, H = S.H, list = needy(data.buildings), now = performance.now() / 1000, i, L, b, d, a, x, y, bw, s, key, cx, cy, n, text, wide, c;
+      var S = K.size(), W = S.W, H = S.H, list = needy(all(data)), now = performance.now() / 1000, i, L, b, d, a, x, y, bw, s, key, cx, cy, n, text, wide, c;
       // In a narrow window the panel at the top left reaches under these: they step down past it.
       var top = W < 1040 ? Math.round($('c3dTotals').parentNode.getBoundingClientRect().bottom - stage.getBoundingClientRect().top) + 8 : 0;
       g.save(); g.translate(0, top);
@@ -1112,6 +1256,7 @@
       // An engine that draws the city as a hall is told where the streets and the empty lots are, so it can lay the
       // bus down the one and stand racks on the other. It is the plan itself, made once for each plan.
       if (K.hall && (!P.town || (sign && !P.town.love))) P.town = { xs: P.xs, zs: P.zs, parks: P.parks, w: P.w, d: P.d, road: ROAD, lot: LOT, gate: P.gate.z,
+        north: P.isle ? P.isle.z0 : null, half: P.isle ? Math.max(-P.isle.x0, P.isle.x1) : 0,
         love: sign ? { name: sign.name, w: sign.w, z: sign.z, tall: sign.s * 7 } : null };      // and the words of the sign in the square, and how much room they have
       K.paint(t, { span: Math.max(120, P.w, P.d), mood: frame.mood, pulse: 99, gridY: -0.62, bloom: 0.44, town: P.town || null, screens: screens });
       shade(K.size());

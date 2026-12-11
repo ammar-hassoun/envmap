@@ -84,10 +84,31 @@ sys.exit(r.get("code", 255))
 '''
 
 
+# what `vim-cmd vmsvc/message` printed on ESXi 8.0.3 while a disconnect of a
+# CD whose door the guest locked waited (11 December 2026)
+DOOR_ID = "81621851"
+DOOR_QUESTION = (f"Virtual machine message {DOOR_ID}:\n"
+                 "The guest operating system has locked the CD-ROM door and is probably using the CD-ROM, which "
+                 "can prevent the guest from recognizing media changes. If possible, eject the CD-ROM from inside "
+                 "the guest before disconnecting. Disconnect anyway and override the lock? \n"
+                 "   0. button.yes (Yes)\n"
+                 "   1. button.no (No) [default]\n")
+
+
 def host_key(seed: str) -> str:
     """A key line as known_hosts holds one (after the host name)."""
     blob = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + hashlib.sha256(seed.encode()).digest()
     return "ssh-ed25519 " + base64.b64encode(blob).decode()
+
+
+def guest_reads(uuid: str) -> str:
+    """The firmware UUID a guest reads for vSphere's config.uuid: its first
+    three groups byte-swapped (measured on the test hosts)."""
+    if not re.match(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", uuid or ""):
+        return ""
+    a, b, c, rest = uuid.lower().split("-", 3)
+    sw = lambda h: "".join(reversed([h[i:i + 2] for i in range(0, len(h), 2)]))   # noqa: E731
+    return f"{sw(a)}-{sw(b)}-{sw(c)}-{rest}"
 
 
 def unquote(word: str) -> str:
@@ -214,6 +235,14 @@ class EsxiShell:
         self.undeletable: set = set()              # files `rm -f` leaves where they are, without a word
         self.cd_fails = False                      # the host does not connect a CD at power-on although it is set to
         self.cd_late = 0.0                         # seconds after a power-on before the host shows the CD as connected
+        # the moved system holds its CD's door shut: a disconnect asks, and waits
+        # for the answer (ESXi 8.0.3 answers No itself after 4 minutes; D6c)
+        self.door_locked = False
+        self.door_wait = 4.0
+        self.door_question = ""
+        self.door_answer = None
+        self.answered: list = []                   # (VM number, message id, choice) of every answer given
+        fake.shell = self                          # the shell of this host, for its VMs' guests to log through
 
     def vmx_path(self, vm: dict) -> str:
         m = re.match(r"^\[([^\]]+)\] (.+)$", vm.get("vmx") or f"[datastore1] {vm['name']}/{vm['name']}.vmx")
@@ -375,6 +404,12 @@ class EsxiShell:
 
     def _run(self, command: str, stdin: bytes) -> tuple[int, bytes, str]:
         f, vms = self.fake, self.fake.vms
+        # how many lines of a file hold a word: a VM's own log (F128)
+        m = re.match(rf"^grep -c -F -e ({QUOTED}) ({QUOTED}) 2>/dev/null \|\| true$", command)
+        if m:
+            word, path = unquote(m.group(1)), unquote(m.group(2))
+            text = self.files.get(path, b"").decode(errors="replace")
+            return 0, f"{sum(word in ln for ln in text.splitlines())}\n".encode(), ""
         # a file received under another name, hashed there, then moved into place
         m = re.match(rf'^cat > ({QUOTED}) && \[ "\$\(sha256sum < ({QUOTED}) \| cut -d \' \' -f 1\)" = ([0-9a-f]{{64}}) \] '
                      rf'&& mv -f ({QUOTED}) ({QUOTED}) \|\| \{{ rm -f ({QUOTED}); exit 1; \}}$', command)
@@ -409,6 +444,28 @@ class EsxiShell:
             if op == "solo/registervm" and len(a) == 3:
                 return 0, (self.register(a[2]) + "\n").encode(), ""
             vm = vms[a[2]]
+            if op == "vmsvc/message" and len(a) == 5:
+                self.answered.append((a[2], a[3], a[4]))
+                if not self.door_question or a[3] != DOOR_ID:
+                    raise ValueError("No such message")
+                self.door_question, self.door_answer = "", a[4]
+                return 0, b"", ""
+            if (op == "vmsvc/device.connection" and len(a) == 5 and a[4] == "0" and self.door_locked
+                    and vm["power"] == "poweredOn"
+                    and any(d["key"] == int(a[3]) and d["type"] == "VirtualCdrom" for d in vm["devices"])):
+                # outside the host's lock: the question is read and answered meanwhile
+                self.door_question, self.door_answer = DOOR_QUESTION, None
+                end = time.time() + self.door_wait
+                while self.door_answer is None and time.time() < end:
+                    time.sleep(0.05)
+                said, self.door_question = self.door_answer or "1", ""   # unanswered: ESXi's default, No
+                if said != "0":
+                    return 1, b"", ("(vim.fault.GenericVmConfigFault) {\n   reason = \"Connection control operation "
+                                    "failed for disk 'sata3:29'.\",\n}\n")
+                self.door_locked = False
+                with f.lock:
+                    next(d for d in vm["devices"] if d["key"] == int(a[3]))["connected"] = False
+                return 0, b"", ""
             with f.lock:
                 if op == "vmsvc/devices.createnic" and len(a) == 5 and a[3] in NIC_TO_API:
                     if a[4] not in ("VM Network", "DB Network", "Transfer"):
@@ -457,7 +514,7 @@ class EsxiShell:
                         self.boot(a[2])
                     return 0, b"", ""
                 if op == "vmsvc/message" and len(a) == 3:
-                    return 0, (self.question or "No message.").encode() + b"\n", ""
+                    return 0, (self.question or self.door_question or "No message.").encode() + b"\n", ""
                 if op == "vmsvc/reload" and len(a) == 3:
                     self.reload(vm)
                     return 0, b"", ""
@@ -548,6 +605,8 @@ class Guest:
         self.noise = ""                            # what the login shell prints before any command runs
         self.sudo = True                           # True, or what sudo says when it refuses a user who is not root
         self.copy_up_after = 8.0                   # seconds a copy started from the disks needs to show VMware Tools
+        self.uuid = None                           # the firmware UUID it reads; None: its VM's own (F128)
+        self.vmware = True                         # it runs in that VM: VMware Tools in it write to that VM's log
         self.lines = ("receiver: memory: every range the sender uses is memory here\n"
                       "disks: pass 1 sent 812 MiB\n")
         if dst_shell is not None:
@@ -667,7 +726,19 @@ class Guest:
                        "iptool=/usr/sbin/ip\ngzip=/usr/bin/gzip\nnm=/usr/bin/nmcli\nos=AlmaLinux 9.4 (Seafoam Ocelot)\n"
                        "selinux=unconfined_u:unconfined_r:unconfined_t:s0\nmount=plain /dev/sda2\nroot=/dev/sda2\n"
                        "defroute=default via 10.20.0.1 dev ens192\nbusy=0\n"
-                       + (f"flags= {self.seen_flags()}\n" if getattr(self, "flags", "") else ""))
+                       + (f"flags= {self.seen_flags()}\n" if getattr(self, "flags", "") else "")
+                       + getattr(self, "check_extra", ""))
+        m = re.search(r"'log (envmap-whoami-[0-9a-f]+)'", script)
+        if m:
+            vm = self.src.vms.get(self.src_moid) or {}
+            said = ""
+            if not self.vmware:
+                said = "Error: vmware-rpctool must be run inside a virtual machine on a VMware hypervisor product."
+            elif getattr(self.src, "shell", None) is not None:
+                sh = self.src.shell
+                log = sh.vmx_path(vm).rsplit("/", 1)[0] + "/vmware.log"
+                sh.files[log] = sh.files.get(log, b"") + f"vcpu-0 - Guest: {m.group(1)}\n".encode()
+            return 0, f"uuid={self.uuid if self.uuid is not None else guest_reads(vm.get('uuid', ''))}\nsaid={said}\n"
         self.scripts.append(script)
         if "gzip -dc /tmp/envmove.gz" in script:
             data = gzip.decompress(self.files.get("/tmp/envmove.gz", b""))

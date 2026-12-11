@@ -199,7 +199,8 @@ def _row(when, name: str, kind: str, where: str = "", detail: str = "",
          renewal: str = UNKNOWN, url: str = "", note: str = "",
          source: str = "", pid: str = "", cid: str = "",
          names: list | None = None, owner: str = "", renewer: str = "",
-         life: int | None = None, age: int | None = None) -> dict | None:
+         life: int | None = None, age: int | None = None,
+         issuer: str = "", issuer_org: str = "", issued=None) -> dict | None:
     """One thing that runs out. None when there is no usable date — a countdown
     with nothing to count to is not information, and guessing today would put
     it at the top of the page.
@@ -221,7 +222,16 @@ def _row(when, name: str, kind: str, where: str = "", detail: str = "",
     if not isinstance(when, date):
         return None
     days = (when - date.today()).days
+    # WHO SIGNED IT, and whether that CA is leaving or losing trust. The
+    # issuer is the filter people asked for after a CA exit: "which of mine
+    # came from them" is unanswerable from a list sorted by date.
+    watch = None
+    if kind == "certificate" and (issuer or issuer_org):
+        from . import certwatch                              # noqa: PLC0415
+        watch = certwatch.match(issuer, issuer_org, issued)
     return {"when": when, "days": days, "band": band(days), "kind": kind,
+            "issuer": (issuer or issuer_org or "").strip(),
+            "watch": watch,
             # EVERY name on the certificate, not just the one in `name`. The
             # blast-radius walk compares the whole SAN list against the hosts
             # an ingress answers for, and they are free here -- the cluster
@@ -338,6 +348,11 @@ def _certificates(user, refresh: bool) -> tuple[list, list]:
                     names=c.get("domains") or [],
                     owner=c.get("owner", ""), renewer=c.get("renewer", ""),
                     life=c.get("lifetime_days"), age=c.get("age_days"),
+                    issuer=c.get("issuer", ""),
+                    issuer_org=c.get("issuer_org", ""),
+                    issued=(date.fromordinal(date.today().toordinal()
+                                             - int(c["age_days"]))
+                            if c.get("age_days") is not None else None),
                     pid=str(r.get("pid", "")), cid=str(r.get("cid", ""))))
 
         # cert-manager objects that are NOT ready are a renewal that has already
@@ -359,6 +374,12 @@ def _certificates(user, refresh: bool) -> tuple[list, list]:
             for o in certlib.orders():
                 if o.get("status") != "ready" or not o.get("expires_at"):
                     continue
+                # A RENEWED CERTIFICATE IS NOT STILL TO DO. Its successor is
+                # its own row; counting the old one as "needs a person" would
+                # put work on the page that was already done.
+                if o.get("replaced_by"):
+                    continue
+                auto = o.get("auto_on") and not o.get("renewal_error")
                 # "issued by this portal" IS NOT TRUE OF ALL OF THEM. A
                 # provider-signed order was issued by somebody else entirely;
                 # the portal only generated the CSR and kept the key. Saying
@@ -370,13 +391,23 @@ def _certificates(user, refresh: bool) -> tuple[list, list]:
                     where=(o.get("ca_label") if o.get("external")
                            else o.get("ca") or "ACME"),
                     detail=("signed by a provider; the key is held here"
-                            if o.get("external") else "issued by this portal"),
+                            if o.get("external") else "issued by this portal"
+                            + _acme_plan(o)),
                     # the portal issues these but does not renew them on its
                     # own — the button is manual, and saying otherwise here
                     # would be the most dangerous lie on the page
                     # the order view is /certs?id=<oid> (a query param), not a
                     # path segment — /certs/<id> is no route and 404'd
-                    renewal=MANUAL, url=f"/certs?id={quote(str(o.get('id', '')))}",
+                    # AUTOMATIC ONLY WHEN IT IS: a certificate set to renew
+                    # by itself whose last attempt did not fail. A failed one
+                    # reads as needing a person until somebody deals with it.
+                    renewal=AUTOMATIC if auto else MANUAL,
+                    url=f"/certs?id={quote(str(o.get('id', '')))}",
+                    note=_acme_note(o),
+                    issuer=o.get("issuer", ""),
+                    issuer_org=o.get("issuer_org", ""),
+                    issued=(o.get("facts") or {}).get("not_before"),
+                    names=o.get("domains") or [],
                     source="acme"))
         except Exception as e:                                 # noqa: BLE001
             notes.append(f"certificate orders could not be read ({e})")
@@ -402,14 +433,50 @@ def _certificates(user, refresh: bool) -> tuple[list, list]:
                 if group.get("key") != "certs":
                     continue
                 for row in group.get("rows") or []:
+                    ca = str(row.get("kind", "")).split(" · ")[-1].strip()
                     out.append(_row(
                         _date(row.get("extra")), row.get("name") or "certificate",
                         "certificate",
                         where=f"{conn.get('name', '')} · {row.get('zone', '')}",
                         detail=row.get("kind", ""),
                         # a CDN pack renews itself while the zone is active
-                        renewal=AUTOMATIC, url="/edge", source="edge"))
+                        renewal=AUTOMATIC, url="/edge", source="edge",
+                        issuer=ca.replace("_", " ")))
     return [r for r in out if r], notes
+
+
+def _acme_plan(o: dict) -> str:
+    """" · renews by itself from 1 February 2027", for the detail line."""
+    if not o.get("auto_on") or o.get("renewal_error"):
+        return ""
+    if o.get("renewal_state") == "renewing":
+        return " · renewing by itself now"
+    return (f" · renews by itself from {o['renew_on']}"
+            + (" (the CA's suggested window)"
+               if o.get("renew_basis") == "ari" else ""))
+
+
+def _acme_note(o: dict) -> str:
+    """The one line under an EnvMap-issued certificate on the radar.
+
+    Raised EARLY: a certificate that needs a person says so from the day its
+    renewal falls due (a third of its life left, or when the CA asks through
+    ACME Renewal Info), not from the day it enters a colour band.
+    """
+    if o.get("renewal_error"):
+        return ("automatic renewal failed: " + o["renewal_error"][:160]
+                + (" — no more automatic attempts" if o.get("renewal_gave_up")
+                   else ""))
+    if o.get("auto_on") or o.get("external"):
+        # nothing to warn about: the plan goes in the detail line instead,
+        # because the radar draws every note as a warning
+        return ""
+    if o.get("renew_due"):
+        return (f"renewal needs you — due since {o['renew_on']}"
+                + (" (the CA asked through ACME Renewal Info)"
+                   if o.get("renew_basis") == "ari" else ""))
+    return (f"renewal needs you from {o['renew_on']}" if o.get("renew_on")
+            else "")
 
 
 # ── the rest ───────────────────────────────────────────────────
@@ -832,13 +899,16 @@ def facets(rows: list) -> dict:
         "projects": tally(lambda r: [(r["pid"], r["project"])] if r.get("pid") else []),
         "clusters": tally(lambda r: [(r["cid"], r["cluster"])] if r.get("cid") else []),
         "regions": tally(lambda r: [(x, x) for x in (r.get("regions") or ())]),
+        "issuers": tally(lambda r: [(r["issuer"], r["issuer"])]
+                         if r.get("issuer") else []),
     }
 
 
 def collect(user, kinds=None, horizon: int = 0, q: str = "",
             renewal: str = "", refresh: bool = False, band_only: str = "",
             month: str = "", project: str = "", cluster: str = "",
-            region: str = "", aside: bool = False) -> dict:
+            region: str = "", aside: bool = False, issuer: str = "",
+            watch: bool = False) -> dict:
     """Everything that runs out, soonest first.
 
     `horizon` in days narrows to what falls due inside it; 0 means everything,
@@ -909,6 +979,12 @@ def collect(user, kinds=None, horizon: int = 0, q: str = "",
         rows = [r for r in rows if r.get("cid") == cluster]
     if region:
         rows = [r for r in rows if region in (r.get("regions") or ())]
+    # WHO SIGNED IT: exact, from the facet, so the option's count is the
+    # length of the list it opens.
+    if issuer:
+        rows = [r for r in rows if r.get("issuer") == issuer]
+    if watch:
+        rows = [r for r in rows if r.get("watch")]
     # The tiles are the filter: clicking "Expired" must show the expired ones
     # and nothing else, which a "next N days" horizon cannot express.
     if band_only in BAND_ORDER:
@@ -934,6 +1010,10 @@ def collect(user, kinds=None, horizon: int = 0, q: str = "",
             # the same `kept` scope the tab is showing, not over everything.
             "aside_count": sum(1 for r in kept if r["aside"]),
             "aside": aside,
+            # Certificates from a CA on the watch list, over the same scope
+            # the tiles describe — the banner links to watch=1, which opens
+            # exactly these.
+            "watched": sum(1 for r in scope if r.get("watch")),
             "summary": summary(scope)}
 
 

@@ -695,7 +695,7 @@ def nic_add(es: Esxi, moid: str, network: str, adapter: str = "vmxnet3") -> dict
 
 
 def nic_set(es: Esxi, moid: str, key: int, network: str | None = None,
-            connected: bool | None = None) -> dict:
+            connected: bool | None = None, start_connected: bool | None = None) -> dict:
     el = _device_el(es, moid, key)
     if network is not None:
         b = _kid(el, "backing")
@@ -712,6 +712,12 @@ def nic_set(es: Esxi, moid: str, key: int, network: str | None = None,
             raise VirtError("that adapter cannot be connected or disconnected")
         _set(con, "connected", _b(connected))
         _set(con, "startConnected", _b(connected))
+    if start_connected is not None:
+        # the power-on setting alone, the card's connection now untouched
+        con = _kid(el, "connectable")
+        if con is None:
+            raise VirtError("that adapter cannot be connected or disconnected")
+        _set(con, "startConnected", _b(start_connected))
     return _reconfig(es, moid, _change("edit", to_xml(el, "device")))
 
 

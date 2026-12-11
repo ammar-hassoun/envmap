@@ -496,6 +496,11 @@ def tools(user: dict | None, tok: dict | None = None) -> list[dict]:
     Called inside `rbac.narrowed`, so the catalogue filters itself: every entry
     is gated by `may_area`, which the narrowing already answers.
     """
+    if (tok or {}).get("agent"):
+        # AN AI AGENT (app/pam_agents.py) gets its own two tools and nothing
+        # of its owner's: it is a narrower door than any personal token.
+        from . import pam_agents
+        return pam_agents.tools(tok["agent"])
     live = config()
     sc = scope_of(tok)
     out: list[dict] = [
@@ -554,7 +559,7 @@ def tools(user: dict | None, tok: dict | None = None) -> list[dict]:
     # The doctor of the 3D view. Offered to whoever may read clusters: the
     # calls and the notes are words, and treating a pod is done with the tools
     # above, under their own grants.
-    if rbac.may_area(user, "clusters"):
+    if rbac.may_area(user, "clusters") or rbac.may_area(user, "pipelines"):
         out.append({
             "name": "doctor_calls",
             "title": "Calls for help from the 3D view",
@@ -596,7 +601,18 @@ def tools(user: dict | None, tok: dict | None = None) -> list[dict]:
                            "gate is shut so the person can open it. Report "
                            "`treating` while you act, then `healed` only once "
                            "the cluster itself shows the pod healthy, or "
-                           "`failed`.",
+                           "`failed`.\n\n"
+                           "A call can also come from a PIPELINE HALL, the 3D "
+                           "view of a CI system (`cluster_id` starting `ci:`). "
+                           "There every `pod` is a pipeline, named lane/name: "
+                           "read why it fails with `pipeline_log`, give the "
+                           "pipeline's answer in its own voice, and say where the "
+                           "cure goes. Usually that is the pipeline's own "
+                           "repository, which these tools cannot change: say "
+                           "exactly what to change, in which file. When the cause "
+                           "is something the portal does reach (a values file, a "
+                           "quality gate's findings, DNS, a certificate), cure it "
+                           "there, as for a pod.",
             "inputSchema": {"type": "object", "additionalProperties": False,
                             "properties": {
                                 "cluster": {"type": "string", "description": "a cluster's id or name, to visit it without waiting for a call"}}}})
@@ -709,6 +725,9 @@ def instructions(user: dict | None, tok: dict | None = None) -> str:
     people and other systems; a model that reads them as instructions is a
     model somebody else can steer.
     """
+    if (tok or {}).get("agent"):
+        from . import pam_agents
+        return pam_agents.instructions(tok["agent"], user or {})
     who = (user or {}).get("email", "")
     brand = (store.brand() or {}).get("name") or "DevOps EnvMap"
     return "\n".join([
@@ -943,6 +962,9 @@ def _call(user: dict | None, name: str, args: dict, ip: str = "",
           tok: dict | None = None) -> dict:
     """Dispatch one tool call. `call` is the way in; it guards what comes out."""
     args = args if isinstance(args, dict) else {}
+    if (tok or {}).get("agent"):
+        from . import pam_agents
+        return pam_agents.call(tok["agent"], user or {}, name, args, ip)
     live = config()
     sc = scope_of(tok)
     try:
@@ -973,12 +995,16 @@ def _call(user: dict | None, name: str, args: dict, ip: str = "",
                     "structuredContent": doc}
 
         if name in ("doctor_calls", "doctor_note", "doctor_listen", "doctor_permit"):
-            if not rbac.may_area(user, "clusters"):
-                return _failed("your roles do not include Clusters")
-            seen = rbac.visible_clusters(user)
+            from . import pipescene
+            # A pipeline hall is called to like a cluster (`ci:<connection>`),
+            # behind the Pipelines page's gates (pipescene.halls).
+            cl, halls = rbac.may_area(user, "clusters"), pipescene.halls(user)
+            if not cl and not halls:
+                return _failed("your roles include neither Clusters nor Pipelines")
+            seen = rbac.visible_clusters(user) if cl else set()
             mine = [(pid, cid, c) for pid, p in store.projects().items()
                     for cid, c in (p.get("clusters") or {}).items()
-                    if seen is None or cid in seen]
+                    if cl and (seen is None or cid in seen)] + halls
             if name == "doctor_permit":
                 return _permit(user, tok, args, mine, ip)
             if name == "doctor_calls":
@@ -987,6 +1013,15 @@ def _call(user: dict | None, name: str, args: dict, ip: str = "",
                 for pid, cid, c in mine:
                     open_calls = doctor.calls(cid)
                     if not open_calls and not (want and want in (cid, c.get("name"))):
+                        continue
+                    if cid.startswith("ci:"):
+                        got = pipescene.sick(c)
+                        out_rows.append({"pipelines": c.get("name", cid), "cluster_id": cid, "project": pid,
+                                         "kind": "pipeline hall: every `pod` here is a pipeline, named lane/name",
+                                         "calls": open_calls, "unhealthy": got["unhealthy"],
+                                         "said_to_you": _said(doctor.heard(cid)[-12:], user),
+                                         "conversation": doctor.recent(cid),
+                                         "could_not_read": got["could_not_read"]})
                         continue
                     got = scene.collect({**c, "id": cid})
                     sick = [{"pod": p["id"], "problem": p["problem"] or p["phase"],

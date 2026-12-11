@@ -1259,6 +1259,28 @@ def delete_secret_key(pid, rgid, env, fname, key: str) -> None:
     path.write_text(yamledit.remove_key(text, sealed, key))
 
 
+def remove_key_at(pid, rgid, env, fname, path: list) -> None:
+    """Delete the key at `path` (mapping keys from the root), one line's worth.
+
+    For Seal from the repository hygiene check: once a plaintext value has been
+    sealed into the file's SealedSecret block, its clear copy goes. Mappings
+    only — a value inside a list has no key to remove it by, and the hygiene
+    page says so instead of offering Seal there.
+    """
+    p = values_path(pid, rgid, env, fname)
+    text = p.read_text()
+    node = yamledit.parse(text)
+    for step in path[:-1]:
+        if not isinstance(node, dict) or step not in node:
+            raise ValueError(f"'{'.'.join(path)}' is no longer in the file")
+        node = node[step]
+    if not isinstance(node, dict) or path[-1] not in node:
+        raise ValueError(f"'{'.'.join(path)}' is no longer in the file")
+    out = yamledit.remove_key(text, node, path[-1])
+    yamledit.parse(out)           # refuse to write a file that no longer parses
+    p.write_text(out)
+
+
 def save_sealed_secrets(pid, rgid, env, fname, sealed: dict) -> list[str]:
     path = values_path(pid, rgid, env, fname)
     text = path.read_text()

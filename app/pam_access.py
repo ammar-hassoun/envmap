@@ -64,6 +64,14 @@ def _migrate(c) -> None:
                  "CREATE INDEX IF NOT EXISTS idx_pam_req_status "
                  "ON pam_requests(status)"):
         c.execute(stmt)
+    # AN AI AGENT'S REQUEST is a row here too (see app/pam_agents.py), so it
+    # is decided, expired and listed by the same rules: `agent_id` says whose,
+    # and `command` is set when the yes is for one exact command rather than
+    # a window.
+    have = {r["name"] for r in c.execute("PRAGMA table_info(pam_requests)")}
+    for col in ("agent_id", "command"):
+        if col not in have:
+            c.execute(f"ALTER TABLE pam_requests ADD COLUMN {col} TEXT DEFAULT ''")
 
 
 db.register(_migrate)
@@ -150,8 +158,11 @@ def file_request(who: str, target: dict, reason: str, ticket: str,
     return get(rid)
 
 
-def decide(rid: str, approver: str, approve: bool, note: str = "") -> dict:
-    """Approve or deny a pending request. The window starts now."""
+def decide(rid: str, approver: str, approve: bool, note: str = "",
+           minutes: int | None = None) -> dict:
+    """Approve or deny a pending request. The window starts now, and lasts
+    what was asked unless the approver chose a length (`minutes`), which an
+    agent's owner does."""
     r = get(rid)
     if not r:
         raise Refused("that request is gone")
@@ -161,13 +172,15 @@ def decide(rid: str, approver: str, approve: bool, note: str = "") -> dict:
         raise Refused("nobody may approve their own request")
     now = _now()
     starts, ends = "", ""
+    length = int(minutes) if approve and minutes else int(r["minutes"])
     if approve:
         starts = _iso(now)
-        ends = _iso(now + _dt.timedelta(minutes=int(r["minutes"])))
+        ends = _iso(now + _dt.timedelta(minutes=length))
     db.run("UPDATE pam_requests SET status = ?, decided_by = ?, decided = ?, "
-           "note = ?, starts = ?, ends = ? WHERE id = ? AND status = 'pending'",
+           "note = ?, starts = ?, ends = ?, minutes = ? WHERE id = ? AND "
+           "status = 'pending'",
            ("approved" if approve else "denied", approver, _iso(now),
-            (note or "").strip()[:NOTE_MAX], starts, ends, rid))
+            (note or "").strip()[:NOTE_MAX], starts, ends, length, rid))
     return get(rid)
 
 
@@ -207,9 +220,11 @@ def mine(who: str, limit: int = 50) -> list:
 def pending(visible=None) -> list:
     """Requests waiting for a decision, oldest first. `visible`, when given,
     is the set of target ids the reader's role reaches (None means all)."""
+    # An agent's requests are answered on their own card (pam_agents), by
+    # its owner or a second person under a different rule, so not here.
     rows = [_view(r) for r in db.q(
         "SELECT * FROM pam_requests WHERE status = 'pending' "
-        "ORDER BY created")]
+        "AND COALESCE(agent_id, '') = '' ORDER BY created")]
     return [r for r in rows if visible is None or r["target_id"] in visible]
 
 
@@ -217,6 +232,7 @@ def recent(visible=None, limit: int = 50) -> list:
     """Decided requests, newest first, for the approver's record."""
     rows = [_view(r) for r in db.q(
         "SELECT * FROM pam_requests WHERE status != 'pending' "
+        "AND COALESCE(agent_id, '') = '' "
         "ORDER BY COALESCE(NULLIF(decided, ''), created) DESC LIMIT ?",
         (limit,))]
     return [r for r in rows if visible is None or r["target_id"] in visible]

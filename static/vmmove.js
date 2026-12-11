@@ -75,6 +75,7 @@
     async function choices() {
       var t = target();
       $$('[data-pve-only]').forEach(function (e) { e.hidden = t.flavor !== 'proxmox'; });
+      $$('[data-esxi-only]').forEach(function (e) { e.hidden = t.flavor !== 'esxi'; });
       $('[data-store-label]').textContent = t.flavor === 'proxmox' ? 'Storage for the disks' : 'Datastore';
       if (t.flavor === 'proxmox') {
         fill(nodeSel, (t.nodes || []).map(function (n) { return { label: n, value: n }; }), nodeSel.value || box.dataset.node);
@@ -131,7 +132,19 @@
       list($('[data-plan-notes]'), p.notes || [], 'note');
       var f = $('[data-plan-facts]');
       f.textContent = '';
-      var rows = [
+      var rows = p.mode === 'storage' ? [
+        ['Moved', p.src.power === 'running' ? 'by Proxmox’s own disk move, while it runs: nothing is asked of the guest'
+          : 'by Proxmox’s own disk move, powered off: it is not started'],
+        ['To', p.dst.storage + ' on ' + p.dst.node + ', the node it is on'],
+        ['Disks', (p.src.disks || []).map(function (d) { return d.key + ' ' + d.gib + ' GiB on ' + d.storage; }).join(', ') || '—'],
+        ['Cards', 'kept as they are: only its disks move']
+      ] : p.mode === 'cluster' ? [
+        ['Moved', p.src.power === 'running' ? 'by Proxmox’s own live migration, while it runs: nothing is asked of the guest'
+          : 'by Proxmox’s own migration, powered off: it is not started'],
+        ['To', p.dst.node + (p.dst.storage ? ' · its disks copied to ' + p.dst.storage : ' · its disks are on storage both nodes share')],
+        ['Disks', (p.src.disks || []).map(function (d) { return d.key + ' ' + d.gib + ' GiB'; }).join(', ') || '—'],
+        ['Cards', 'kept as they are: the same bridge and VLAN on the other node']
+      ] : [
         p.mode === 'off' ? ['Moved', 'powered off: its disks are copied and read back; it is not started']
           : ['Guest', (p.src.os || '?') + (p.src.kernel ? ' · kernel ' + p.src.kernel : '')],
         ['New VM', p.dst.conn_name + (p.dst.node ? ' · ' + p.dst.node : '') + ' · disks on ' + p.dst.storage],
@@ -175,8 +188,9 @@
   var job = $('[data-move-job]');
   if (job) {
     var id = job.dataset.id, seen = 0, t0 = null;
-    var isOffJob = job.dataset.mode === 'off';
-    var ORDER = isOffJob ? ['preparing', 'copying', 'finishing', 'done']
+    var isOffJob = job.dataset.mode === 'off', isCluster = job.dataset.mode === 'cluster',
+      isStore = job.dataset.mode === 'storage';
+    var ORDER = isOffJob || isCluster || isStore ? ['preparing', 'copying', 'finishing', 'done']
       : ['preparing', 'copying', 'frozen', 'finishing', 'done'];
     function size(n) {
       n = +n || 0;
@@ -200,7 +214,17 @@
           i < reached ? 'past' : i === reached ? (j.state === 'done' ? 'past' : 'now') : 'later';
       });
       var ban = $('[data-job-banner]');
-      var msg = (isOffJob ? {
+      var cg = j.progress || {}, online = !!(j.built || {}).online || (isStore && !!(j.cluster || {}).online);
+      var msg = (isStore ? {
+        done: '✓ Moved by Proxmox’s own disk move: its disks are on ' + j.dst.storage + '. It ' +
+          (online ? 'ran all along' : 'was not started') + ', and kept its id and settings.',
+        undone: '↺ Not moved: its disks stay where they were, and it carries on as it was.',
+        failed: '✕ Not every disk moved. Each disk is whole where it is: see below.' } : isCluster ? {
+        done: '✓ Moved by Proxmox’s own migration: it ' + (online ? 'runs' : 'is') + ' on ' + j.dst.node +
+          (online && cg.downtime_ms !== undefined && cg.downtime_ms !== null ? ', paused ' + cg.downtime_ms + ' ms at the switch' : '') +
+          '. It kept its id and settings, and nothing of it is left on ' + j.src.node + '.',
+        undone: '↺ Not moved: it carries on on ' + j.src.node + ', as it was.',
+        failed: '✕ Not moved; nothing changed for the VM.' } : isOffJob ? {
         done: '✓ Moved: the new VM carries its name and is powered off, as the VM was. Every byte of its disks was read back from the new storage. The old VM is kept, renamed, until you delete it.',
         undone: '↺ Undone: the VM is powered off where it was. What was made for the move was removed.',
         failed: '✕ The move did not complete; nothing changed for the VM. See what is left below.' } : {
@@ -209,7 +233,27 @@
         failed: '✕ The move could not start; nothing changed for the VM.',
         stuck: '⚠ The move needs you: see below.' })[j.state];
       var copy = $('[data-job-copy]');
-      if (copy) {
+      if (copy && isStore) {
+        var sgo = ['starting', 'preparing', 'copying'].indexOf(j.state) !== -1;
+        copy.hidden = !sgo;
+        $('[data-job-stop]').hidden = !sgo;
+        $('[data-job-bar]').style.width = (cg.total ? Math.round(Math.min(1, (+cg.done || 0) / cg.total) * 1000) / 10 : 0) + '%';
+        $('[data-job-numbers]').textContent = cg.total
+          ? 'Disks · ' + size(cg.done) + ' of ' + size(cg.total) + ' moved' + (online ? ' while it runs' : '') +
+            (cg.vols > 1 ? ' · ' + (cg.vols_done || 0) + ' of ' + cg.vols + ' disks' : '')
+          : 'Proxmox is starting the disk move.';
+      } else if (copy && isCluster) {
+        var cgo = ['starting', 'preparing', 'copying'].indexOf(j.state) !== -1;
+        copy.hidden = !cgo;
+        $('[data-job-stop]').hidden = !cgo;
+        var cf = cg.step === 'switched' ? 0.97 : cg.step === 'memory' && cg.mem_total ? 0.75 + 0.22 * Math.min(1, (+cg.mem_done || 0) / cg.mem_total)
+          : cg.total ? 0.75 * Math.min(1, (+cg.done || 0) / cg.total) : 0;
+        $('[data-job-bar]').style.width = (Math.round(cf * 1000) / 10) + '%';
+        $('[data-job-numbers]').textContent = cg.step === 'switched' ? 'Switching over.' :
+          cg.step === 'memory' && cg.mem_total ? 'Memory · ' + size(cg.mem_done) + ' of ' + size(cg.mem_total) + ' copied while it runs' :
+          cg.total ? 'Disks · ' + size(cg.done) + ' of ' + size(cg.total) + ' copied' + (online ? ' while it runs' : '') :
+          'Proxmox is starting the migration.';
+      } else if (copy) {
         var g = j.progress || {}, going = ['starting', 'preparing', 'copying'].indexOf(j.state) !== -1;
         copy.hidden = !(going || (j.state === 'finishing' && g.total));
         $('[data-job-stop]').hidden = !going;
@@ -221,7 +265,7 @@
             (g.breaks ? ' · ' + g.breaks + ' connection break' + (g.breaks > 1 ? 's' : '') + ', carried on' : '')
           : 'The two helpers are being made and started.';
       }
-      if (msg && j.why && j.state === 'undone') msg += ' ' + j.why;
+      if (msg && j.why && (j.state === 'undone' || ((isCluster || isStore) && j.why))) msg += ' ' + j.why.charAt(0).toUpperCase() + j.why.slice(1);
       ban.hidden = !msg;
       if (msg) { ban.textContent = msg; ban.className = 'flash' + (j.state === 'done' ? '' : j.state === 'undone' ? ' warn' : ' err'); }
       $('[data-job-decide]').hidden = isOffJob || !(j.state === 'stuck' || j.state === 'frozen');
@@ -249,7 +293,8 @@
     $$('[data-decide]').forEach(function (b) {
       b.addEventListener('click', async function () {
         var what = b.dataset.decide;
-        var ask = what === 'stop' ? 'Stop the move? It is undone: the helpers and the new VM are removed, and the VM stays as it is.' :
+        var ask = what === 'stop' && isCluster ? 'Stop the move? Proxmox stops the migration, and the VM carries on where it is.' :
+          what === 'stop' ? 'Stop the move? It is undone: the helpers and the new VM are removed, and the VM stays as it is.' :
           what === 'back' ? 'Restart the new VM so the VM carries on where it was?' :
           'Power the old copy off and keep the VM on the new one?';
         if (!window.confirm(ask)) return;

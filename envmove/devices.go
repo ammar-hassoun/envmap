@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -69,6 +68,50 @@ func pciPrint(devs []pciDev) {
 
 func pciRemove(addr string) error {
 	return os.WriteFile(filepath.Join(pciRoot, addr, "remove"), []byte("1"), 0)
+}
+
+// pciWhere is every PCI device's place in the tree, taken before anything is
+// let go of (pciPlaces), for bringing them back where they were (pciComeBack).
+var pciWhere []string
+
+// pciPlaces returns each device's path under /sys/devices.
+func pciPlaces() []string {
+	ents, err := os.ReadDir(pciRoot)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range ents {
+		p, err := filepath.EvalSymlinks(filepath.Join(pciRoot, e.Name()))
+		if i := strings.Index(p, "/devices/"); err == nil && i >= 0 {
+			out = append(out, p[i+len("/devices/"):])
+		}
+	}
+	return out
+}
+
+// pciComeBack has the kernel find again the devices let go of where they were: on the deepest bus still there for each,
+// deepest first, the whole tree last and only when needed (comeBackPlan says
+// why). A device still missing after that is looked for in the whole tree.
+func pciComeBack() {
+	rescan := func(p string) { os.WriteFile(p, []byte("1"), 0o200) }
+	if len(pciWhere) == 0 {
+		rescan("/sys/bus/pci/rescan")
+		return
+	}
+	present := func(a string) bool { _, err := os.Stat(filepath.Join(pciRoot, a)); return err == nil }
+	busThere := func(b string) bool { _, err := os.Stat("/sys/class/pci_bus/" + b); return err == nil }
+	buses, whole := comeBackPlan(pciWhere, "", present, busThere)
+	for _, b := range buses {
+		rescan("/sys/class/pci_bus/" + b + "/rescan")
+	}
+	if !whole {
+		left, w := comeBackPlan(pciWhere, "", present, busThere)
+		whole = w || len(left) > 0
+	}
+	if whole {
+		rescan("/sys/bus/pci/rescan")
+	}
 }
 
 // letGo detaches every device that has a driver, except the ones to keep, the
@@ -397,24 +440,43 @@ func unloadOnly(name string) error {
 }
 
 // quietVMCI stops what uses VMware's VMCI device before the freeze, and
-// returns what puts it all back. A driver that went on using the old VM's
-// VMCI state spun for ever on the new one (the balloon driver in
-// vmci_write_data, real ESXi 8.0.3 hosts, 29 November 2026), so the balloon
-// and the VMCI socket modules are unloaded for the move and loaded again
-// afterwards. The VMCI driver itself always stays (see neverDetached). VMware
-// Tools hold a VMCI socket, so they are stopped for the moment of the move
-// (they are frozen during it anyway) and started again afterwards.
-func quietVMCI() func() {
+// returns what puts it all back. VMware Tools hold a VMCI socket, so they are
+// stopped for the moment of the move (they are frozen during it anyway) and
+// started again afterwards; the balloon and the VMCI socket modules are
+// unloaded and loaded again afterwards.
+//
+// On the new VM the VMCI driver still holds the old VM's device set-up: the
+// new device was never told where the driver's buffers are. The first thing
+// to send it a datagram spins for ever with interrupts off (vmci_write_data
+// waits for a "busy" flag only the device clears). That was the balloon
+// driver, loaded again after the move: its first work creates a doorbell. A
+// processor spinning with interrupts off answers no other processor, so the
+// next module load waited on it for ever and the system ran nowhere (test
+// hosts, 30 November 2026, three moves in three; the old copy had already
+// powered itself off). The driver cannot set the device up again without a
+// restart: letting go of the device dereferences a queue pair that is never
+// there (qp_guest_endpoint_destroy, even with nothing using VMCI: test VM, 30
+// November 2026), and on a new device the same teardown would spin too. So on
+// the new VM the balloon and the VMCI socket modules stay unloaded until the
+// system restarts, and nothing may load them before that (keepOff). VMware
+// Tools work without them, through their own channel. Where the move is undone
+// and the system carries on where it was, its own VMCI device is the one the
+// driver set up, and everything comes back as it was.
+//
+// A user that cannot be unloaded is a hang carried to the new VM, so the move
+// stops here, before anything is frozen.
+func quietVMCI() (func(), error) {
+	none := func() {}
 	if _, err := os.Stat("/sys/module/vmw_vmci"); err != nil {
-		return func() {}
+		return none, nil
 	}
 	var stopped, unloaded []string
 	// This program was started through VMware Tools and sits in their
 	// service's group: stopping the tools would stop it too (seen on the test
 	// host, 29 November 2026). It moves to a group of its own first.
 	if err := ownGroup(); err != nil {
-		fmt.Printf("VMCI: this program cannot leave the tools' service group (%v); the tools keep running and VMCI stays attached\n", err)
-		return func() {}
+		return none, fmt.Errorf("VMCI: this program cannot leave VMware Tools' service group (%v), so the tools "+
+			"cannot be stopped for the move; on the new VM they would wait for ever on the old VM's VMCI device", err)
 	}
 	for _, svc := range []string{"vmtoolsd", "open-vm-tools"} {
 		if exec.Command("systemctl", "is-active", "--quiet", svc).Run() == nil &&
@@ -434,21 +496,82 @@ func quietVMCI() func() {
 			nap(250)
 		}
 	}
-	fmt.Printf("VMCI: tools stopped %v, modules unloaded %v; the VMCI device itself stays attached\n", stopped, unloaded)
-	return func() {
+	back := func() {
+		if arrivedElsewhere && len(unloaded) > 0 {
+			if err := keepOff(unloaded); err != nil {
+				fmt.Printf("VMCI: %v\n", err)
+			}
+			fmt.Printf("VMCI: %v stay unloaded on this machine until the system restarts: VMware's VMCI "+
+				"driver still holds the old VM's set-up and cannot be set up again without a restart. VMware "+
+				"Tools work without them\n", unloaded)
+			unloaded = nil
+		}
 		for i := len(unloaded) - 1; i >= 0; i-- {
 			modprobeCmd(unloaded[i]).Run()
+		}
+		if arrivedElsewhere && targetPlatform != "" && targetPlatform != "vmware" && len(stopped) > 0 {
+			fmt.Printf("VMware Tools (%s) stay stopped: this machine is %s, not VMware; on VMware they start by themselves\n",
+				strings.Join(stopped, ", "), targetPlatform)
+			stopped = nil
 		}
 		for _, svc := range stopped {
 			exec.Command("systemctl", "start", svc).Run()
 		}
 	}
+	if users := vmciUsers(); users != "" {
+		back()
+		return none, fmt.Errorf("VMCI: %s; on the new VM it would wait for ever on the old VM's VMCI device, "+
+			"so nothing was frozen", users)
+	}
+	fmt.Printf("VMCI: tools stopped %v, modules unloaded %v; the VMCI device itself stays attached\n", stopped, unloaded)
+	return back, nil
+}
+
+// vmciUsers says what still uses the VMCI driver, or "": a module that holds
+// it, or a program that has its device file open (the driver's count).
+func vmciUsers() string {
+	holders, _ := os.ReadDir("/sys/module/vmw_vmci/holders")
+	if len(holders) > 0 {
+		var names []string
+		for _, h := range holders {
+			names = append(names, h.Name())
+		}
+		return fmt.Sprintf("%s still use%s VMware's VMCI driver and could not be unloaded",
+			strings.Join(names, ", "), map[bool]string{true: "s", false: ""}[len(names) == 1])
+	}
+	if b, err := os.ReadFile("/sys/module/vmw_vmci/refcnt"); err == nil && strings.TrimSpace(string(b)) != "0" {
+		return fmt.Sprintf("a program holds VMware's VMCI device open (%s users)", strings.TrimSpace(string(b)))
+	}
+	return ""
+}
+
+// arrivedElsewhere is set once the frozen part says the system runs on the
+// other machine.
+var arrivedElsewhere bool
+
+// keepOff stops the modules named from being loaded until the system
+// restarts: a rule in /run, which is memory. Anything may ask for them (the
+// balloon answers to the machine's make, the VMCI sockets to the first socket
+// of their kind), and either one loaded now would spin as above.
+func keepOff(mods []string) error {
+	var b strings.Builder
+	b.WriteString("# EnvMap Move: VMware's VMCI driver keeps the old VM's set-up until this system restarts,\n" +
+		"# and these modules would wait on it for ever. This file is in memory and goes with the restart.\n")
+	for _, m := range mods {
+		fmt.Fprintf(&b, "install %s /bin/false\n", m)
+	}
+	if err := os.MkdirAll("/run/modprobe.d", 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile("/run/modprobe.d/envmove-vmci.conf", []byte(b.String()), 0o644)
 }
 
 // quietConsole takes the console off the frame buffer for the move, and
-// returns what puts it back. VMware's display driver refuses the memory image
-// while the console's frame buffer is shown ("Can't hibernate while 3D
-// resources are active"): on some starts every time.
+// returns what puts it back, so that nothing draws while the system is frozen.
+// It was once taken for the cure of VMware's display driver refusing the
+// memory image ("Can't hibernate while 3D resources are active"). It is not:
+// a screen that shows anything at all keeps the buffer the driver can pass
+// by, console or no console. See quietDisplay.
 func quietConsole() func() {
 	var off []string
 	vts, _ := filepath.Glob("/sys/class/vtconsole/vtcon*")
@@ -462,6 +585,17 @@ func quietConsole() func() {
 		}
 	}
 	return func() {
+		for _, c := range vmwCards() {
+			if c.dead() {
+				return // its frame buffer is VMware's absent screen (display_linux.go, leaveDead, consoleOnOwnScreen)
+			}
+		}
+		if len(off) > 0 && !fbRegistered() {
+			// The old machine's display left with its frame buffer (F33), and the
+			// frame buffer console bound to none faults the kernel (F69).
+			fmt.Println("display: no frame buffer on this machine yet; the text console goes onto the screen when the display driver starts")
+			return
+		}
 		for _, v := range off {
 			os.WriteFile(filepath.Join(v, "bind"), []byte("1"), 0o200)
 		}
@@ -471,17 +605,13 @@ func quietConsole() func() {
 // ownGroup moves this process into a control group of its own, out of the
 // systemd service it was started from, so that stopping that service leaves it
 // running. Its later children (the frozen part) start there too.
-func ownGroup() error {
-	pid := []byte(strconv.Itoa(os.Getpid()))
-	if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err == nil { // the unified hierarchy
-		d := "/sys/fs/cgroup/envmove"
-		os.Mkdir(d, 0o755)
-		return os.WriteFile(d+"/cgroup.procs", pid, 0o200)
-	}
-	d := "/sys/fs/cgroup/systemd/envmove" // systemd's own hierarchy on older systems
-	if _, err := os.Stat("/sys/fs/cgroup/systemd"); err != nil {
-		return err
-	}
-	os.Mkdir(d, 0o755)
-	return os.WriteFile(d+"/cgroup.procs", pid, 0o200)
-}
+//
+// F130 (CentOS 7 started on Proxmox, test hosts, 11 December 2026): EnvMap
+// starts the move through the QEMU guest agent, so this program sat in the
+// agent's service group. That service is bound to the agent's port, a device
+// the move lets go of before the freeze: systemd stopped the service and
+// killed its whole group, this program with it, three seconds after its last
+// line. Nothing froze; the system ran on with its network cards and its agent
+// let go of, and EnvMap took it for frozen. This was done only for VMware
+// Tools; it is now the first thing a move does, on every machine (send).
+func ownGroup() error { return ownGroupAt("/sys/fs/cgroup", os.Getpid()) }

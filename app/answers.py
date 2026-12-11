@@ -975,6 +975,47 @@ def q_ingress(user, question: str, cid: str, focus: str = "") -> dict:
             "rows": rows, "note": note, "focus": term}
 
 
+def q_upgrades(user, question: str, cid: str, focus: str = "") -> dict:
+    """The upgrade and end-of-life radar (app/eolradar.py), a row per finding
+    and a row per check that could not be made, so a client is never told
+    "nothing found" about a check nobody ran."""
+    from . import eolradar
+    recs = _cluster_records(user, cid)
+    rows, reading = [], []
+    for c in recs:
+        got = eolradar.peek(c)
+        if got is None and len(recs) == 1:
+            got = eolradar.radar(c)          # one cluster asked for: read it
+        if got is None:
+            reading.append(c.get("name", c["id"]))
+            continue
+        for ch in got["checks"]:
+            link = ch["links"][0][1] if ch["links"] else ""
+            if ch["status"] == "unknown" or (ch["note"] and ch["status"] != "found"):
+                rows.append({"cluster": c.get("name"), "check": ch["title"],
+                             "state": "could not check", "severity": "",
+                             "object": "", "detail": ch["note"],
+                             "date": ch["date"], "fix": "", "source": link})
+            for i in ch["items"]:
+                rows.append({"cluster": c.get("name"), "check": ch["title"],
+                             "state": "found", "severity": i["severity"],
+                             "object": i["object"], "detail": i["detail"],
+                             "date": ch["date"], "fix": ch["fix"],
+                             "source": link})
+    order = {"found": 0, "could not check": 1}
+    rows.sort(key=lambda r: (order.get(r["state"], 2),
+                             eolradar.SEV_ORDER.get(r["severity"], 9),
+                             r["cluster"] or "", r["check"]))
+    note = "upgrade blockers and end-of-life findings"
+    if reading:
+        note += " — still reading: " + ", ".join(reading)
+    elif not rows:
+        note = "every check ran and found nothing on these clusters"
+    return {"columns": ["cluster", "check", "state", "severity", "object",
+                        "detail", "date", "fix", "source"],
+            "rows": rows, "note": note}
+
+
 def _safe(fn, *a):
     """Run a reader, returning its error as a string instead of raising: one
     broken connection must not empty the whole answer."""
@@ -1043,6 +1084,20 @@ CATALOGUE = {
                   "domain", "url", "route", "routes", "published", "exposed"],
         "help": "host names a cluster serves, the address they point at, and "
                 "which service is behind each",
+    },
+    "upgrades": {
+        "unit": "findings",
+        "label": "upgrade and end-of-life radar", "area": "clusters",
+        "run": q_upgrades, "cluster": True,
+        "words": ["upgrade", "upgrades", "eol", "deprecated", "deprecation",
+                  "retired", "retirement", "bitnami", "cgroup", "containerd",
+                  "removed", "archived"],
+        "help": "what blocks a cluster's next upgrade or has reached end of "
+                "life: ingress-nginx and its annotations, cgroup v1 and "
+                "containerd 1.x nodes, Bitnami images, the Kubernetes "
+                "Dashboard, and APIs removed in the next minor; each with its "
+                "date, a source link and the fix, and checks the cluster's "
+                "credentials could not make say so",
     },
     "pipelines": {
         "unit": "pipelines",
@@ -1950,7 +2005,24 @@ def q_repos(user, question: str, cid: str, focus: str = "") -> dict:
                                        env=g["envs"][0]) or {}
         except Exception:                                     # noqa: BLE001
             st = {}
+        # The repository hygiene check's figures for this checkout, from its
+        # cache — never a scan inside a question. The findings themselves
+        # (file, line, key, rule; never a value) are in `security_findings`.
+        try:
+            from . import hygiene
+            hit = hygiene.peek(repolib.checkout(g["pid"], g["rgid"], g["envs"][0]))
+        except Exception:                                     # noqa: BLE001
+            hit = None
+        if hit is None:
+            hyg = "not scanned yet"
+        else:
+            fs = hit.get("findings") or []
+            sec = sum(1 for f in fs if f["rule"] in hygiene.SECRET_RULES)
+            act = len(fs) - sec
+            hyg = (f"{sec} plaintext secret(s), {act} unpinned action(s)"
+                   if fs else "none")
         rows.append({
+            "hygiene findings": hyg,
             "project": g["project"], "region": g["region"],
             "repository": g["repository"], "branch": g["branch"] or st.get("branch") or "",
             "environments": ", ".join(sorted(g["envs"])),
@@ -1964,7 +2036,7 @@ def q_repos(user, question: str, cid: str, focus: str = "") -> dict:
                 "cluster's own form in Settings → Kubernetes clusters")
     return {"columns": ["project", "region", "repository", "branch",
                         "environments", "services", "own credentials",
-                        "uncommitted"],
+                        "uncommitted", "hygiene findings"],
             "rows": rows, "note": note}
 
 
@@ -2039,8 +2111,10 @@ CATALOGUE["repos"] = {
     "run": q_repos,
     "words": ["repo", "repos", "repository", "repositories", "git", "bitbucket",
               "github", "gitlab", "branch", "branches", "clone", "checkout"],
-    "help": "the git repositories behind each region, their branch and whether "
-            "the working copy has uncommitted changes",
+    "help": "the git repositories behind each region, their branch, whether "
+            "the working copy has uncommitted changes, and how many plaintext "
+            "secrets and unpinned GitHub Actions the repository hygiene check "
+            "found in it",
 }
 CATALOGUE["config"] = {
     "unit": "config files", "label": "service configuration", "area": "config",
@@ -2180,13 +2254,21 @@ def q_expiry(user, question: str, cid: str, focus: str = "") -> dict:
     # "what needs renewing" is a question about work, not about dates
     manual = _flag(question, "manual", "renew", "renewing", "renewal",
                    "action", "do", "need", "needs")
+    # "which certificates come from a CA that is leaving" is the question a
+    # CA exit makes people ask; it is the radar's watch filter.
+    watch = _flag(question, "distrusted", "distrust", "leaving", "exit",
+                  "watch", "watchlist")
     got = radar.collect(user, horizon=horizon,
-                        renewal=radar.MANUAL if manual else "")
+                        renewal=radar.MANUAL if manual else "", watch=watch)
     rows = [{"expires": r["on"], "when": radar.days_word(r["days"]),
              "what": r["name"], "kind": r["kind"], "where": r["where"],
              "renews": ("itself" if r["renewal"] == radar.AUTOMATIC
                         else "needs a person" if r["renewal"] == radar.MANUAL
                         else "unknown"),
+             "issuer": r.get("issuer", ""),
+             "ca watch": ((r["watch"]["reason"] + " — " + r["watch"]["link"])
+                          if r.get("watch") else ""),
+             "note": r.get("note", ""),
              "detail": r["detail"], "expires_at": r["on"]}
             for r in got["rows"]]
     note = "everything with an expiry date"
@@ -2195,9 +2277,15 @@ def q_expiry(user, question: str, cid: str, focus: str = "") -> dict:
     if manual:
         note += ", needing a person"
     s = got["summary"]
+    if watch:
+        note += ", from a CA that is leaving or distrusted"
     if s["expired"]:
         note += f" — {s['expired']} already expired"
-    return {"columns": ["expires", "when", "what", "kind", "where", "renews"],
+    if got.get("watched") and not watch:
+        note += (f" — {got['watched']} from a CA that is leaving or "
+                 "distrusted (see the ca watch column)")
+    return {"columns": ["expires", "when", "what", "kind", "where", "renews",
+                        "issuer", "ca watch", "note"],
             "rows": rows, "note": note, "time_field": "expires_at"}
 
 
@@ -2208,7 +2296,9 @@ CATALOGUE["expiry"] = {
               "renewal", "renewals", "renewing", "warranty", "warranties",
               "overdue", "lapsed", "due", "runs", "out", "soon"],
     "help": "everything that runs out — certificates, warranties, "
-            "subscriptions and licences — and which of them nothing renews",
+            "subscriptions and licences — which of them nothing renews, who "
+            "issued each certificate, and which come from a CA that is "
+            "leaving or distrusted",
 }
 
 

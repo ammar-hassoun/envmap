@@ -8,7 +8,7 @@
     credential is brokered — the vault holds it, the person never sees it — and
     every live session is recorded and audited. SOPs are the runbooks the
     terminal shows beside the shell. -#}
-{% set cur = sec if sec in ('targets', 'sessions', 'active', 'sops', 'requests') else 'targets' %}
+{% set cur = sec if sec in ('targets', 'sessions', 'active', 'sops', 'requests', 'agents') else 'targets' %}
 {% set PROTO_ICON = {'ssh':'square-terminal','rdp':'layout-grid','vnc':'layout-grid',
     'http':'globe','https':'globe','postgres':'database','mysql':'database'} %}
 
@@ -18,11 +18,14 @@
     <p class="sub">Targets, the credential to reach each one — brokered, never
       shown — and a recording of every session.</p>
   </div>
-  <div style="display:flex;gap:9px;align-items:center;">
+  <div style="display:flex;gap:9px;align-items:center;flex-wrap:wrap;justify-content:flex-end;margin-bottom:10px;">
     {% if may('settings') %}
     <a class="btn btn-ghost" href="/settings/pam">Settings</a>{% endif %}
     {#- Disabled with the reason, never removed: adding a target is choosing
         where a credential will be sent, and it is its own grant. -#}
+    {% if not why_no_add %}<a class="btn btn-ghost" href="/pam/import" style="white-space:nowrap;">Import from Boundary</a>
+    {% else %}<button type="button" class="btn btn-ghost" disabled style="white-space:nowrap;"
+      title="{{ why_no_add }}">Import from Boundary</button>{% endif %}
     {% if not why_no_add %}<a class="btn" href="/pam/targets/new">＋ New target</a>
     {% else %}<button type="button" class="btn" disabled
       title="{{ why_no_add }}">＋ New target</button>{% endif %}
@@ -52,7 +55,9 @@
      {'key': 'sops', 'label': 'SOPs', 'count': sop_count,
       'icon': 'clipboard-list'},
      {'key': 'requests', 'label': 'Requests', 'count': req_count,
-      'icon': 'key-round'}], wide=true) }}
+      'icon': 'key-round'},
+     {'key': 'agents', 'label': 'AI agents', 'count': agent_count,
+      'icon': 'sparkles'}], wide=true) }}
 
 {# Every tile opens exactly what it counts. #}
 <div class="ex-tiles">
@@ -431,6 +436,10 @@ window.pamRowFilter = function (q, rows, count, none) {
 {# ── Access requests ───────────────────────────────────────── #}
 {% elif cur == 'requests' %}
 {% include "_pam_requests.html" %}
+
+{# ── AI agents ─────────────────────────────────────────────── #}
+{% elif cur == 'agents' %}
+{% include "_pam_agents.html" %}
 
 {# ── Active ────────────────────────────────────────────────── #}
 {% else %}

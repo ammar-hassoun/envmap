@@ -281,6 +281,12 @@ def _migrate(c: sqlite3.Connection) -> None:
     for col in ("owner", "beat", "request_id"):
         if col not in shave:
             c.execute(f"ALTER TABLE pam_sessions ADD COLUMN {col} TEXT DEFAULT ''")
+    # Which AI agent ran this session's command, if one did (app/pam_agents.py).
+    # `who` stays the OWNER, the person accountable; these say which of their
+    # agents acted, so a recording reads "agent X, owner Y".
+    for col in ("agent_id", "agent_name"):
+        if col not in shave:
+            c.execute(f"ALTER TABLE pam_sessions ADD COLUMN {col} TEXT DEFAULT ''")
     # A target's SSH host key, pinned at first contact. See `seed_known_hosts`.
     c.execute("""CREATE TABLE IF NOT EXISTS pam_hostkeys (
         target_id TEXT PRIMARY KEY, host TEXT NOT NULL DEFAULT '',
@@ -419,6 +425,14 @@ DEFAULTS = {"enabled": (os.environ.get("PORTAL_PAM", "") or "").strip().lower()
             # default; the two are pinned together by tests/test_chart.py.
             "guacd_image": "guacamole/guacd:1.6.0",
             "clipboard": "both",          # both | paste-only | off -- see CLIPBOARD
+            # AI AGENTS (app/pam_agents.py): one command at a time on an SSH
+            # target, after the owner's yes, recorded. Off by default: a new
+            # kind of caller on production SSH is a decision somebody makes.
+            "agents": False,
+            "agent_max_window": 60,       # longest window an approver may grant, minutes
+            "agent_rate": 10,             # commands a minute, per agent
+            "agent_output_kb": 64,        # stdout kept per command; stderr a quarter
+            "agent_timeout": 60,          # seconds one command may run
             "keep_days": 0,               # trim recordings older than this
             "keep_mb": 0}                 # cap the whole store at this size
 
@@ -438,6 +452,7 @@ def config() -> dict:
     if got.get("clipboard") not in CLIPBOARD:
         got["clipboard"] = "both"
     got["web_browser"] = bool(got.get("web_browser"))
+    got["agents"] = bool(got.get("agents"))
     for txt in ("web_image", "web_browser_name", "web_cluster", "web_namespace",
                 "guacd_image", "guac_color_depth",
                 "web_vnc_password", "web_cpu_req", "web_mem_req",
@@ -465,6 +480,8 @@ def config() -> dict:
                            ("keep_days", 0, 3650), ("keep_mb", 0, 1024 * 1024),
                            ("web_spares", 0, 8),
                            ("web_ready_timeout", 60, 3600),
+                           ("agent_max_window", 15, 480), ("agent_rate", 1, 120),
+                           ("agent_output_kb", 4, 1024), ("agent_timeout", 5, 600),
                            ("web_page_timeout", 5, 300)):
         try:
             # A BLANK FALLS BACK TO THE DEFAULT, never to the floor. `or 0`
@@ -2553,7 +2570,7 @@ def _session_rows(where: str = "", args: tuple = ()) -> list:
     sql = ("SELECT id, target_id, target_name, protocol, who, address, "
            "proj_id AS pid, rgn_id AS rgid, started, ended, seconds, out_bytes, "
            "cmd_count, status, ip, rec_kind, rec_rel, source, sha256, reason, "
-           "ticket, session_time FROM pam_sessions")
+           "ticket, session_time, agent_id, agent_name FROM pam_sessions")
     if where:
         sql += " WHERE " + where
     sql += " ORDER BY started DESC LIMIT 1000"
@@ -2568,7 +2585,7 @@ def _session_rows(where: str = "", args: tuple = ()) -> list:
 
 def sessions(pid: str = "", rgid: str = "", who: str = "", protocol: str = "",
              target_id: str = "", d_from: str = "", d_to: str = "",
-             visible=None) -> list:
+             visible=None, kind: str = "") -> list:
     """Recorded sessions, newest first, filtered by place / user / target /
     protocol / date range.
 
@@ -2577,7 +2594,7 @@ def sessions(pid: str = "", rgid: str = "", who: str = "", protocol: str = "",
     person granted App A sees App A's sessions and no others — a session whose
     target they cannot see (or one with no resolvable target) is not theirs."""
     where, args = _session_where(pid, rgid, who, protocol, target_id,
-                                 d_from, d_to)
+                                 d_from, d_to, kind)
     rows = _session_rows(where, args)
     if visible is not None:
         rows = [r for r in rows if r.get("target_id") in visible]
@@ -2586,7 +2603,8 @@ def sessions(pid: str = "", rgid: str = "", who: str = "", protocol: str = "",
 
 def _session_where(pid: str = "", rgid: str = "", who: str = "",
                    protocol: str = "", target_id: str = "",
-                   d_from: str = "", d_to: str = "") -> tuple[str, tuple]:
+                   d_from: str = "", d_to: str = "",
+                   kind: str = "") -> tuple[str, tuple]:
     """The SQL for a sessions filter -- one definition, so the list, the stats
     readout and "clear everything matching" cannot disagree about what matches.
 
@@ -2603,6 +2621,11 @@ def _session_where(pid: str = "", rgid: str = "", who: str = "",
         clauses.append("substr(started, 1, 10) >= ?"); args.append(d_from)
     if d_to:
         clauses.append("substr(started, 1, 10) <= ?"); args.append(d_to)
+    # WHO DROVE IT: an AI agent, or a person at a keyboard.
+    if kind == "agent":
+        clauses.append("COALESCE(agent_id, '') != ''")
+    elif kind == "person":
+        clauses.append("COALESCE(agent_id, '') = ''")
     return " AND ".join(clauses), tuple(args)
 
 
@@ -2743,14 +2766,15 @@ def delete_session(sid: str) -> bool:
 
 def clear_sessions(pid: str = "", rgid: str = "", who: str = "",
                    protocol: str = "", target_id: str = "",
-                   d_from: str = "", d_to: str = "", visible=None) -> int:
+                   d_from: str = "", d_to: str = "", visible=None,
+                   kind: str = "") -> int:
     """Delete every recording matching the filter -- all of them, not the
     newest 1,000 the list shows, so "cleared" means cleared. The filter is the
     SAME one the list is shown with (place / user / target / date), through the
     one `_session_where`, so clear can never remove more than the view implied.
     A session that is still running is left alone (see `delete_session`)."""
     where, args = _session_where(pid, rgid, who, protocol, target_id,
-                                 d_from, d_to)
+                                 d_from, d_to, kind)
     rows = [dict(r) for r in _conn().execute(
         "SELECT id, target_id FROM pam_sessions"
         + (" WHERE " + where if where else ""), args).fetchall()]
@@ -2860,9 +2884,10 @@ def session_facets(pid: str = "", rgid: str = "", visible=None) -> dict:
 
 def sessions_stats(pid: str = "", rgid: str = "", who: str = "",
                    protocol: str = "", target_id: str = "",
-                   d_from: str = "", d_to: str = "", visible=None) -> dict:
+                   d_from: str = "", d_to: str = "", visible=None,
+                   kind: str = "") -> dict:
     rows = sessions(pid, rgid, who, protocol, target_id, d_from, d_to,
-                    visible=visible)
+                    visible=visible, kind=kind)
     return {
         "count": len(rows),
         "seconds": sum(int(r.get("seconds") or 0) for r in rows),

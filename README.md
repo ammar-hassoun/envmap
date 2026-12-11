@@ -7,6 +7,7 @@
 [![Docs](https://img.shields.io/badge/docs-envmap.tech-0b7285)](https://envmap.tech/docs/)
 [![AlternativeTo](https://img.shields.io/badge/AlternativeTo-EnvMap-0C9EF0)](https://alternativeto.net/software/envmap/about/)
 [![Glama MCP server](https://glama.ai/mcp/servers/ammar-hassoun/envmap/badges/score.svg)](https://glama.ai/mcp/servers/ammar-hassoun/envmap)
+[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/ammar-hassoun/envmap)
 
 [Website](https://envmap.tech) · [Docs](https://envmap.tech/docs/) · [See the demo](https://envmap.tech/demo/) · [Walk the 3D city](https://envmap.tech/play/) · [Blog](https://envmap.tech/blog/) · [Discussions](https://github.com/ammar-hassoun/envmap/discussions)
 
@@ -31,6 +32,10 @@ It runs in your own cluster or on one machine with Docker. There is no licence k
 ## Try it
 
 **Look first, install nothing.** [The demo](https://envmap.tech/demo/) is the real screens with pretend data. [The 3D city](https://envmap.tech/play/) is a pretend estate you can walk through and repair.
+
+| [![The 3D city: every Kubernetes cluster is a building, with a blue wheel on the roof when it is well and a red one when it needs help](docs/img/city.webp)](https://envmap.tech/play/) | [![Inside a cluster: a failing pod answers in the game, with its last log lines and what you can ask it or do to it](docs/img/city-pod.webp)](https://envmap.tech/play/) |
+|---|---|
+| *Every cluster is a building. [Play it in your browser](https://envmap.tech/play/), nothing to install.* | *Walk up to a pod and it talks: its logs, its owner, and a restart or the doctor.* |
 
 **Docker Compose**, on any machine with Docker:
 
@@ -89,7 +94,7 @@ Also in the box:
 - **Pipelines and workflows**: Jenkins, GitHub Actions, GitLab CI, Bitbucket Pipelines, Temporal and Airflow.
 - **Monitoring and logs**: firing alerts, Grafana dashboards drawn in place, Elasticsearch, OpenSearch and Loki.
 - **Certificates**: request, renew and download, with the private key kept sealed.
-- **Infrastructure**: Proxmox, vCenter and ESXi, server hardware over Redfish, cloud accounts, storage and IT spend. A preview moves a VM between Proxmox and ESXi hosts: a running Linux VM without stopping it, a powered-off VM without starting it.
+- **Infrastructure**: Proxmox, vCenter and ESXi, server hardware over Redfish, cloud accounts, storage and IT spend. A preview moves a VM between Proxmox and ESXi hosts: a powered-off VM without starting it, and a running Linux VM without stopping it (from ESXi to Proxmox, powered off for now).
 - **Ansible and Terraform**: playbooks, check runs, schedules, stacks and new virtual machines.
 - **AI clients over MCP**: connect Claude Code, Cursor or VS Code with a token that carries only its owner's permissions.
 - **Roles, MFA and audit**: roles built from permission areas, an authenticator for everyone, sign-in with Microsoft Entra ID or any OpenID Connect provider, and a hash-chained log of every change.

@@ -271,6 +271,20 @@ def main() -> int:
           "color-scheme: dark;" in css.split(":root[data-theme")[0]
           and ':root[data-theme="light"]' in css)
 
+    # Reported 22 November 2026 from the public demo: "when I write delete in
+    # the pop-up box, whatever I write is not readable". The typed-"Delete"
+    # box took the theme's text colour and a fixed near-black background, so
+    # on the light theme it was dark text on a dark box, on every delete in the
+    # product. A field whose text follows the theme must take its background
+    # from the theme as well.
+    print("a field you type into keeps its text readable in both themes")
+    for sel, body, where in rules:
+        if not re.search(r"\b(input|textarea)\b", sel):
+            continue
+        themed_text = re.search(r"(?<![-\w])color\s*:\s*var\(", body)
+        fixed_bg = re.search(r"background(?:-color)?\s*:\s*(#[0-9a-fA-F]{3,8}|rgba?\()", body)
+        check(f"{where}: `{sel[:60]}` has themed text on a fixed background ({fixed_bg.group(1) if fixed_bg else ''})",
+              not (themed_text and fixed_bg))
     print("OK" if not bad else f"{bad} FAILED")
     return bad
 

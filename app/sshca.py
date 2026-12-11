@@ -13,6 +13,13 @@ HOW
 
         TrustedUserCAKeys /etc/ssh/envmap_ca.pub
 
+    and, as the settings page tells it to, names the accounts EnvMap may sign
+    in as there (`AuthorizedPrincipalsFile /etc/ssh/envmap_principals/%u`, one
+    file per account): with the first line alone a certificate opens ANY
+    account, root included. Aiming a certificate target (a new one, or its
+    address, port or username) is the Settings permission's for the same
+    reason (`main._why_no_cert_point`, SEC-40).
+
     For each session EnvMap makes a fresh key pair in the session's own
     scratch directory and signs its public half for a few minutes, for the
     target's login name only (`-n <username>`), with an identity naming the

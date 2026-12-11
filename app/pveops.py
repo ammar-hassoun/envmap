@@ -83,14 +83,21 @@ def call(px: provision.Proxmox, method: str, path: str, data: dict | None = None
     except httpx.HTTPError as e:
         raise VirtError(f"Proxmox did not answer: {provision._httperr(e)}") from e
     if r.status_code >= 400:
-        msg = ""
+        msg, why = "", ""
         try:
             body = r.json() or {}
             errs = body.get("errors") or {}
-            msg = body.get("message") or "; ".join(f"{k}: {v}" for k, v in errs.items())
+            msg = str(body.get("message") or "").strip()
+            # A 400 carries both: "Parameter verification failed." and, per
+            # parameter, why. Only the message reached the log (F59, a real
+            # cluster, 10 December 2026), which named nothing to fix.
+            why = ("; ".join(f"{k}: {str(v).strip()}" for k, v in errs.items()) if isinstance(errs, dict)
+                   else str(errs).strip())
         except ValueError:
             pass
         msg = (msg or r.reason_phrase or f"HTTP {r.status_code}").strip()
+        if why:
+            msg = f"{msg} {why}" if msg.endswith((".", ":")) else f"{msg}: {why}"
         if r.status_code in (401, 403) and "permission" not in msg.lower():
             msg = f"permission denied — {msg}"
         raise VirtError(f"Proxmox refused: {msg[:300]}")
@@ -327,10 +334,20 @@ def tasks(px, node: str, vmid=None, limit: int = 25) -> list[dict]:
     return out
 
 
+def upid_node(upid: str, node: str = "") -> str:
+    """The node that runs a task, from its id (UPID:<node>:…); `node` when the
+    id names none. A cluster node knows only the tasks it runs: an ISO sent to
+    another node through the address EnvMap knows is received and copied by
+    the node at that address, and its task asked about on the node it went
+    to is "no such task" (F60, a real cluster, 10 December 2026)."""
+    parts = (upid or "").split(":")
+    return node_ok(parts[1] if len(parts) > 2 and parts[1] else node)
+
+
 def task_info(px, node: str, upid: str) -> dict:
     if not re.match(r"^UPID:[A-Za-z0-9.:@!_-]+$", upid or ""):
         raise VirtError("unknown task")
-    st = call(px, "GET", f"/nodes/{node_ok(node)}/tasks/{urllib.parse.quote(upid, safe='')}/status") or {}
+    st = call(px, "GET", f"/nodes/{upid_node(upid, node)}/tasks/{urllib.parse.quote(upid, safe='')}/status") or {}
     running = st.get("status") == "running"
     ok = st.get("exitstatus") == "OK"
     return {"task": upid, "state": "running" if running else ("success" if ok else "error"),

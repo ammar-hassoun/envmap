@@ -41,8 +41,16 @@ package main
 //	           so the wait becomes 50 ms in the reset path this tool uses
 //	kvm        leaving KVM for another hypervisor: KVM's shortcuts off, its
 //	           clock rewritten for the receiver (kvmfix.go)
+//	display    leaving VMware for another platform: VMware's display driver
+//	           takes no part in freezing and waking (display_linux.go, F52)
+//	pcigsi     the receiving machine's PCI interrupt wiring, which only its ACPI
+//	           program names, put in the kernel's MP interrupt table, and the
+//	           kernel's PCI interrupt hook made the one that reads it (pcigsi.go);
+//	           or both put back as the kernel started, for a receiver whose
+//	           chipset routes its pins to legacy lines
 //	acpiports  give the kernel the receiving machine's ACPI register addresses
-//	           (power button, power-off, reset, the ACPI timer). The kernel keeps
+//	           (power button, power-off, reset, the ACPI timer, the event
+//	           registers every ACPI interrupt is read from). The kernel keeps
 //	           its own copy of that table from boot; without this, powering off
 //	           from inside writes to a port that only existed on the old machine
 
@@ -61,12 +69,49 @@ type edit struct {
 	off       int
 	data      []byte // bytes to put at off
 	keepEndbr bool   // a function entry: if it starts with the branch-tracking mark, keep the mark and write after it
+	ifWas     []byte // put only where the image holds these bytes (as long as data)
 }
 
 type fixSet struct {
-	byPfn  map[uint64][]edit
-	notes  []string
-	clocks []pvEntry // KVM clock records the receiver rewrites (fix kvm)
+	byPfn    map[uint64][]edit
+	notes    []string
+	clocks   []pvEntry // KVM clock records the receiver rewrites (fix kvm)
+	acpiOff  bool      // the moved kernel runs no ACPI program: what the new machine asks of one is done another way (pcihp.go)
+	efiQuiet bool      // the moved kernel calls none of the firmware's runtime services (fwcarry_linux.go)
+}
+
+// acpiOffStub is what acpioff puts at the ACPI evaluator's entry:
+// mov $AE_NOT_FOUND, %eax ; ret.
+var acpiOffStub = []byte{0xb8, 0x05, 0x00, 0x00, 0x00, 0xc3}
+
+// irqRouterStub is what acpioff puts at irqrouter_resume's entry: ret. It
+// returns nothing (void, or void with a context argument in newer kernels).
+var irqRouterStub = []byte{0xc3}
+
+// acpiOffAlready: a move before this one stopped the kernel running its ACPI
+// program (acpioff), and it stays so until the system restarts.
+func acpiOffAlready() bool {
+	syms, _, err := allSymbols()
+	if err != nil {
+		return false
+	}
+	s, ok := syms["acpi_ns_evaluate"]
+	if !ok || s.module != "" {
+		return false
+	}
+	k, err := openKernel(syms)
+	if err != nil {
+		return false
+	}
+	defer k.close()
+	b := make([]byte, 10)
+	if k.read(s.addr, b) != nil {
+		return false
+	}
+	if b[0] == 0xf3 && b[1] == 0x0f && b[2] == 0x1e && b[3] == 0xfa { // the branch-tracking mark acpioff keeps
+		b = b[4:]
+	}
+	return string(b[:len(acpiOffStub)]) == string(acpiOffStub)
 }
 
 // kernelSymbols returns the addresses of the named symbols.
@@ -126,7 +171,7 @@ func resolveFixes(names []string, fadt []byte, s5 []byte) (*fixSet, error) {
 	sym, err := kernelSymbols("_text", "boot_params", "pcibios_enable_irq", "pcibios_disable_irq",
 		"pirq_enable_irq", "pirq_disable_irq", "__efi_call", "efi_call", "acpi_gbl_FADT",
 		"acpi_gbl_xpm1a_status", "acpi_gbl_xpm1a_enable", "acpi_gbl_xpm1b_status", "acpi_gbl_xpm1b_enable", "pmtmr_ioport",
-		"acpi_ns_evaluate", "acpi_gbl_sleep_type_a", "acpi_gbl_sleep_type_b")
+		"acpi_ns_evaluate", "acpi_gbl_sleep_type_a", "acpi_gbl_sleep_type_b", "irqrouter_resume")
 	if err != nil {
 		return nil, err
 	}
@@ -160,6 +205,12 @@ func resolveFixes(names []string, fadt []byte, s5 []byte) (*fixSet, error) {
 			p, data = p+uint64(n), data[n:]
 		}
 	}
+	// entry makes the kernel function at v answer with stub, wherever in its page it begins (entrystub.go)
+	entry := func(fix string, v uint64, stub []byte) {
+		for _, w := range entryPuts(phys(v), stub) {
+			fs.byPfn[w.pfn] = append(fs.byPfn[w.pfn], edit{fix: fix, off: w.off, data: w.data, keepEndbr: w.keepEndbr})
+		}
+	}
 	for _, name := range names {
 		switch name {
 		case "bootdata":
@@ -187,11 +238,7 @@ func resolveFixes(names []string, fadt []byte, s5 []byte) (*fixSet, error) {
 			}
 			if at == 0 {
 				fs.notes = append(fs.notes, "efioff: skipped, this kernel has no firmware runtime calls")
-				continue
-			}
-			p := phys(at)
-			if page-int(p%page) < 20 {
-				fs.notes = append(fs.notes, "efioff: skipped, the call gate sits across a page boundary")
+				fs.efiQuiet = true
 				continue
 			}
 			// mov $EFI_UNSUPPORTED, %rax ; ret
@@ -202,22 +249,53 @@ func resolveFixes(names []string, fadt []byte, s5 []byte) (*fixSet, error) {
 			// 2026). EFI_UNSUPPORTED is what firmware itself answers for a
 			// runtime service it does not offer: "operation not supported".
 			stub := append(append([]byte{0x48, 0xb8}, le64(0x8000000000000003)...), 0xc3)
-			fs.byPfn[p/page] = append(fs.byPfn[p/page], edit{fix: name, off: int(p % page), data: stub, keepEndbr: true})
-			fs.notes = append(fs.notes, "efioff: calls into the firmware's runtime services will answer \"not supported\" instead of running (firmware variables cannot be read or written until the next restart)")
+			entry(name, at, stub)
+			fs.efiQuiet = true
+			// and every entry to it, before it reads the old firmware's tables (entrystub.go, efiWrappers)
+			n, also := 0, ""
+			if all, addrs, err := allSymbols(); err != nil {
+				also = fmt.Sprintf("; only the call gate answers so, as the kernel's symbol list could not be read (%v)", err)
+			} else {
+				own := map[string]uint64{}
+				for nm, s := range all {
+					if s.module == "" {
+						own[nm] = s.addr
+					}
+				}
+				// only the kernel's lasting code: start-up code is freed and its memory used again (entrystub.go, F103)
+				lo, hi := own["_stext"], own["_etext"]
+				for _, a := range efiWrappers(own, func(a uint64) uint64 { return symbolEnd(addrs, a) }, len(endbr64Mark)+len(stub), lo, hi) {
+					entry(name, a, stub)
+					n++
+				}
+				also = fmt.Sprintf(", at the call gate and at the kernel's %d entries to them, before anything of the old firmware is read", n)
+				if lo == 0 || hi <= lo {
+					also = "; only the call gate answers so, as the kernel does not name where its code ends (_stext, _etext)"
+				}
+			}
+			fs.notes = append(fs.notes, "efioff: calls into the firmware's runtime services will answer \"not supported\" instead of running"+also+
+				" (firmware variables cannot be read or written until the next restart)")
 		case "acpioff":
 			at := sym["acpi_ns_evaluate"]
 			if at == 0 {
 				fs.notes = append(fs.notes, "acpioff: skipped, this kernel does not name its ACPI evaluator")
 				continue
 			}
-			pa := phys(at)
-			if page-int(pa%page) < 16 {
-				fs.notes = append(fs.notes, "acpioff: skipped, the evaluator's entry sits across a page boundary")
-				continue
-			}
-			stub := []byte{0xb8, 0x05, 0x00, 0x00, 0x00, 0xc3} // mov $AE_NOT_FOUND, %eax ; ret
-			fs.byPfn[pa/page] = append(fs.byPfn[pa/page], edit{fix: name, off: int(pa % page), data: stub, keepEndbr: true})
+			entry(name, at, acpiOffStub)
+			fs.acpiOff = true
 			note := "acpioff: the kernel will no longer run the old machine's ACPI program"
+			// F124 (11 December 2026, AlmaLinux 9 from Proxmox's Q35 machine to
+			// ESXi with two cards): at wake-up the kernel's ACPI link driver set
+			// every interrupt link of the old machine again (\_SB_.GSIA..GSIH),
+			// each answered "not found" here, and its error path turned
+			// interrupts on inside the resume step: "Interrupts enabled after
+			// irqrouter_resume", a kernel warning with a trace. Those links
+			// belong to the machine that was left and the ACPI program that
+			// would set them is off, so the step returns at once.
+			if ir := sym["irqrouter_resume"]; ir != 0 {
+				entry(name, ir, irqRouterStub)
+				note += "; the old machine's PCI interrupt links are not set again at wake-up"
+			}
 			if a, b := sym["acpi_gbl_sleep_type_a"], sym["acpi_gbl_sleep_type_b"]; a != 0 && b != 0 && len(s5) == 2 {
 				put(name, a, s5[0:1])
 				put(name, b, s5[1:2])
@@ -276,14 +354,63 @@ func resolveFixes(names []string, fadt []byte, s5 []byte) (*fixSet, error) {
 			}
 			fs.notes = append(fs.notes, fmt.Sprintf("acpiports: the kernel's ACPI register addresses will be the receiver's (power control at port %#x)",
 				binary.LittleEndian.Uint32(fadt[64:])))
+			// The kernel's own list of event registers was made from that table
+			// at boot, and is read on every ACPI interrupt (F55, gpeblock.go).
+			fs.notes = append(fs.notes, gpeBlockFix(putPA, fadt))
+		case "pcigsi":
+			spec := targetPCIGSI
+			if targetIRQRoute != "" {
+				spec = "" // the receiver's chipset routes its pins to legacy lines (irqroute): the proven way there
+			}
+			fs.notes = append(fs.notes, pciGSIFix(putPA, spec))
 		case "settle":
 			fs.notes = append(fs.notes, settleFix(putPA))
 		case "kvm":
 			n, c := kvmFix(putPA)
 			fs.notes = append(fs.notes, n...)
 			fs.clocks = c
+		case "caps":
+			fs.notes = append(fs.notes, capsFix(putPA))
+		case "apicrate":
+			n, err := apicRateFix(putPA, targetAPICBus)
+			if err != nil {
+				return nil, err
+			}
+			fs.notes = append(fs.notes, n)
+		case "mcebanks":
+			n, err := mceBanksFix(putPA, targetBanks)
+			if err != nil {
+				return nil, err
+			}
+			fs.notes = append(fs.notes, n)
+		case "msrs":
+			fs.notes = append(fs.notes, msrsFix(putPA, targetMSRs, targetMSRsSaid))
+		case "pciehp":
+			fs.notes = append(fs.notes, pciehpFix(putPA, targetPCIEHP))
+		case "gfpcount":
+			ks, err := os.ReadFile("/proc/kallsyms")
+			if err != nil {
+				fs.notes = append(fs.notes, "gfpcount: skipped, the kernel's symbol table cannot be read")
+				continue
+			}
+			at, note := gfpCountAt(string(ks))
+			if at != 0 {
+				p := phys(at)
+				if page-int(p%page) < 4 {
+					fs.notes = append(fs.notes, "gfpcount: skipped, the count sits across a page boundary")
+					continue
+				}
+				was, now := gfpCountEdit()
+				fs.byPfn[p/page] = append(fs.byPfn[p/page], edit{fix: name, off: int(p % page), data: now, ifWas: was})
+			}
+			fs.notes = append(fs.notes, note)
+		case "display":
+			fs.notes = append(fs.notes, displayPMFix(putPA, targetPlatform))
+			if n := conMapFix(putPA, targetPlatform); n != "" {
+				fs.notes = append(fs.notes, n)
+			}
 		default:
-			return nil, fmt.Errorf("unknown fix %q (bootdata, noacpiirq, efioff, acpioff, acpiports, settle, kvm)", name)
+			return nil, fmt.Errorf("unknown fix %q (bootdata, noacpiirq, efioff, acpioff, acpiports, pcigsi, settle, kvm, caps, apicrate, mcebanks, msrs, pciehp, display, gfpcount)", name)
 		}
 	}
 	return fs, nil

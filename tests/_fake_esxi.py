@@ -46,10 +46,12 @@ def _t(el, name, default=""):
     return (k.text or "").strip() if k is not None else default
 
 
-# what the free licence still answers: reading, and nothing else
+# what the free licence still answers: reading, and a VM's console ticket
+# (AcquireTicket, measured on a free-licence ESXi 8 host on 30 November 2026:
+# the ticket is handed out, so a console opens there)
 READ_OPS = {"RetrieveServiceContent", "Login", "Logout", "RetrievePropertiesEx", "ContinueRetrievePropertiesEx",
             "CreateContainerView", "DestroyView", "QueryConfigOption", "SearchDatastore_Task",
-            "SearchDatastoreSubFolders_Task"}
+            "SearchDatastoreSubFolders_Task", "AcquireTicket"}
 
 
 def free_licence(host) -> None:
@@ -555,7 +557,8 @@ class FakeEsxi:
             "config.version": S(vm.get("hw") or "vmx-21"), "config.uuid": S(vm.get("uuid") or f"4210{moid:0>4}-fake"),
             "config.template": S("false", "xsd:boolean"),
             "guest.toolsRunningStatus": S(vm["tools"]), "guest.toolsVersionStatus2": S("guestToolsCurrent"),
-            "guestHeartbeatStatus": S("green" if on and vm["tools"] == "guestToolsRunning" else "gray"),
+            "guestHeartbeatStatus": S(vm.get("heartbeat") or ("green" if on and vm["tools"] == "guestToolsRunning"
+                                                               else "gray")),
             "summary.config.numCpu": S(vm["cpus"]), "summary.config.memorySizeMB": S(vm["mem"]),
             "summary.config.template": S("false"),
             "summary.runtime.maxCpuUsage": S(vm["cpus"] * 2300),
@@ -580,7 +583,7 @@ class FakeEsxi:
                 raise Fault("InvalidProperty", "config.hardware.motherboardLayout")
             return S(vm.get("layout") or "i440bxHostBridge")
         if p == "runtime.bootTime":
-            return S("2026-11-12T08:00:00Z", "xsd:dateTime") if on else None
+            return S(vm.get("boot") or "2026-11-12T08:00:00Z", "xsd:dateTime") if on else None
         if p == "guest.ipAddress":
             return S(vm["ip"]) if on and vm["ip"] else None
         if p == "guest.hostName":
@@ -629,6 +632,8 @@ class FakeEsxi:
                 if v == "Max:0":
                     mask.add(f)
             vm["cpu_mask"] = mask
+        if want == "poweredOn" and (vm["power"] != "poweredOn" or desc == "reset"):
+            vm["boot"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         vm["power"] = want
         vm["tools"] = "guestToolsRunning" if want == "poweredOn" else "guestToolsNotRunning"
         vm["uptime"] = 60 if want == "poweredOn" else 0
@@ -773,6 +778,9 @@ class FakeEsxi:
                 d["network"] = _t(back, "deviceName")
             if con is not None:
                 d["connected"] = _t(con, "connected") == "true"
+                if _t(con, "startConnected"):
+                    # kept apart from the connection now, as ESXi keeps them (F137)
+                    d["start_connected"] = _t(con, "startConnected") == "true"
             if op == "add":
                 d.update(mac="00:50:56:aa:bb:%02x" % (key % 256), controller=100, unit=8)
         elif t == "VirtualCdrom":
@@ -806,6 +814,9 @@ class FakeEsxi:
                  int(_t(cfg, "memoryMB")) / 1024, 1, "", power="poweredOff")
         vm["devices"] = [{"type": "VirtualPCIController", "key": 100}]
         vm["firmware"] = _t(cfg, "firmware") or "bios"
+        vm["secure_boot"] = _t(_k(cfg, "bootOptions"), "efiSecureBootEnabled") == "true"
+        if _t(cfg, "uuid"):
+            vm["uuid"] = _t(cfg, "uuid")
         vm["extra"] = _extra_in(cfg)
         for ch in cfg:
             if _l(ch.tag) != "deviceChange":

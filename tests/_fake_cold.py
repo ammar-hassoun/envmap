@@ -52,6 +52,7 @@ class ColdLab:
         self.digests: dict = {}          # role -> what it names instead of the real digests
         self.asked: list = []            # (role, how) every time a helper was listened to
         self.starts: list = []           # every helper start, in order
+        self.note: dict = {}             # role -> what its step after the copy says (settling)
 
     def start(self, role: str, disks: int) -> None:
         self.on[role], self.disks[role] = time.time(), disks
@@ -82,7 +83,7 @@ class ColdLab:
                     "checked": int(self.total * (t - self.copy_s) / self.check_s) if role == "take" else 0,
                     "digests": [""] * n}
         return {**s, "state": "done", "disk": n, "done": self.total, "sent": self.total // 3,
-                "checked": self.total if role == "take" else 0,
+                "checked": self.total if role == "take" else 0, **({"note": self.note[role]} if role in self.note else {}),
                 "digests": self.digests.get(role) or [f"{0xC01D0000 + i:016x}" for i in range(n)]}
 
     def text(self, role: str, console: bool) -> str | None:
@@ -158,11 +159,11 @@ class ColdPve(AgentPve):
                         and self.lab.state(role) is not None)
         return super().has_agent(vmid)
 
-    def run_script(self, vmid, script) -> tuple[int, str]:
+    def run_script(self, vmid, script, confined: bool = False) -> tuple[int, str]:
         role = role_of(self.guests[vmid]["config"].get("name", ""))
         if role:
             return 0, self.lab.text(role, console=False) or ""
-        return super().run_script(vmid, script)
+        return super().run_script(vmid, script, confined)
 
     def guest(self, m, node, kind, vmid, rest, p):
         g = self.guests.get(vmid)
@@ -281,8 +282,15 @@ class ColdEsxi(FakeEsxi):
         name = _t(cfg, "name")
         vm = _vm(name, _t(cfg, "guestId"), _t(cfg, "guestId"), int(_t(cfg, "numCPUs")),
                  int(_t(cfg, "memoryMB")) / 1024, 1, "", power="poweredOff")
-        vm["devices"] = [{"type": "VirtualPCIController", "key": 100}]
+        # what every ESXi VM has without being asked: its PCI bus and two IDE
+        # controllers, keys 200 and 201, which a ConfigSpec names as they are
+        vm["devices"] = [{"type": "VirtualPCIController", "key": 100},
+                         {"type": "VirtualIDEController", "key": 200, "bus": 0},
+                         {"type": "VirtualIDEController", "key": 201, "bus": 1}]
         vm["firmware"] = _t(cfg, "firmware") or "bios"
+        vm["secure_boot"] = _t(_k(cfg, "bootOptions"), "efiSecureBootEnabled") == "true"
+        if _t(cfg, "uuid"):
+            vm["uuid"] = _t(cfg, "uuid")
         vm["notes"] = _t(cfg, "annotation")
         vm["extra"] = {_t(e, "key"): _t(e, "value") for e in cfg if _l(e.tag) == "extraConfig"}
         vm["hw"] = _t(cfg, "version") or "vmx-21"
@@ -313,7 +321,8 @@ class ColdEsxi(FakeEsxi):
                     file = given                     # an existing disk, used where it is
                 else:
                     return self._task(name, "createVm", error=f"File {given} was not found")
-                d.update(controller=abs(int(_t(dev, "controllerKey"))) * 10, unit=int(_t(dev, "unitNumber")),
+                ck = int(_t(dev, "controllerKey"))
+                d.update(controller=ck if ck > 0 else abs(ck) * 10, unit=int(_t(dev, "unitNumber")),
                          kb=int(_t(dev, "capacityInKB")), thin=True, file=file)
             elif t == "VirtualCdrom":
                 d.update(controller=abs(int(_t(dev, "controllerKey"))) * 10, unit=int(_t(dev, "unitNumber") or 0),
@@ -324,6 +333,7 @@ class ColdEsxi(FakeEsxi):
                 continue
             else:
                 d.update(network=_t(back, "deviceName"), connected=False, mac=_t(dev, "macAddress").lower(),
+                         start_connected=_t(con, "startConnected") == "true",     # as ESXi keeps it (F137)
                          address_type="manual", controller=100, unit=7 + len(vm["devices"]))
             vm["devices"].append(d)
         vm["vmx"] = f"[datastore1] {name}/{name}.vmx"

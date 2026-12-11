@@ -43,6 +43,11 @@ import urllib.request
 
 TIMEOUT = 15
 CACHE_TTL = 60
+# The two DNS APIs, named once. Certificate renewal writes challenge records
+# through the same endpoints (app/acmedns.py), and a test stands a fake API up
+# by pointing these at it rather than patching every call site.
+CF_API = "https://api.cloudflare.com/client/v4"
+NS1_API = "https://api.nsone.net/v1"
 
 PROVIDERS = {
     "cloudflare": {
@@ -144,7 +149,7 @@ def _call(url: str, headers: dict, skip_tls: bool = False, method: str = "GET",
 
 def _cf(c: dict, path: str, method: str = "GET",
         body: dict | None = None) -> tuple[int, dict]:
-    return _call(f"https://api.cloudflare.com/client/v4{path}",
+    return _call(f"{CF_API}{path}",
                  {"Authorization": f"Bearer {c['token']}"},
                  bool(c.get("skip_tls")), method, body)
 
@@ -191,7 +196,7 @@ def test(c: dict) -> tuple[bool, str]:
                 return True, "API key accepted"
             return False, f"HTTP {code} {str(doc)[:120]}"
         if kind == "ns1":
-            code, doc = _call("https://api.nsone.net/v1/zones",
+            code, doc = _call(f"{NS1_API}/zones",
                               {"X-NSONE-Key": c["token"]}, bool(c.get("skip_tls")))
             if code == 200:
                 n = len(doc) if isinstance(doc, list) else "?"
@@ -410,7 +415,7 @@ def _bunny_inventory(c: dict) -> dict:
 
 
 def _ns1_inventory(c: dict) -> dict:
-    code, doc = _call("https://api.nsone.net/v1/zones",
+    code, doc = _call(f"{NS1_API}/zones",
                       {"X-NSONE-Key": c["token"]}, bool(c.get("skip_tls")))
     if code != 200:
         raise EdgeError(f"HTTP {code} {str(doc)[:160]}")

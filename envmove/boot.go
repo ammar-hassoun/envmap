@@ -131,6 +131,10 @@ type bootConfig struct {
 	Role  string     `json:"role"`
 	To    string     `json:"to"`
 	Disks []coldSlot `json:"disks"`
+	// a taker of a Windows moved to another hypervisor: its cards (wincarry.go)
+	Windows []winCard `json:"windows,omitempty"`
+	// and the disk drivers that must start with it there (winhive.go)
+	WinBoot []string `json:"winboot,omitempty"`
 }
 
 // bringBack watches for the moving system waiting for a verdict, and when it
@@ -254,6 +258,16 @@ func bootInit() {
 			say("refused a hand-over: %v", err)
 			continue
 		}
+		// A kernel without the driver of this machine's card would start, find no
+		// card and wait for ever, with the sender waiting on it (F65, rxmods.go).
+		nets, given, rest := takeNets(cmdline)
+		cmdline = rest
+		if why := netRefusal(cardDriver(strings.Fields(id)[0]), nets, given); why != "" {
+			c.Write([]byte("REFUSED " + why + "\n"))
+			c.Close()
+			say("refused a hand-over: %s", why)
+			continue
+		}
 		c.Write([]byte("TAKEN\n"))
 		c.Close()
 		// Every connection to the receiving kernel must carry this move's token.
@@ -275,6 +289,27 @@ func bootInit() {
 		}
 		here, _ := readMemmap()
 		here = withLonePages(here, say)
+		keep, rest := keepsFirmware(cmdline)
+		cmdline = rest
+		var notes []string // said by the next kernel in its answer (handed with its ACPI facts)
+		if need, rest := senderRAM(cmdline); len(need) > 0 && keep {
+			// F133: the system keeps this machine's ACPI; only the bottom of
+			// SeaBIOS's block, below every table, may be given.
+			cmdline = rest
+			here, notes = withFirmwareEdgeFor(here, need, say)
+		} else if len(need) > 0 {
+			cmdline = rest // for this receiver only, not the next kernel's
+			var acpi bool
+			here, acpi = withFirmwareFor(here, need, say)
+			if acpi {
+				// its ACPI tables are its memory now (acpiGiven)
+				var said []string
+				cmdline, said = withoutACPI(cmdline)
+				for _, s := range said {
+					say("%s", s)
+				}
+			}
+		}
 		ln.Close()
 		// Every device this kernel used is stopped and reset before the next
 		// kernel takes over: a card still busy when kexec jumps can write into
@@ -282,8 +317,18 @@ func bootInit() {
 		if err := letGo(nil); err != nil {
 			say("letting go of the devices: %v", err)
 		}
+		// This machine's ACPI facts, read here where its tables are intact, for
+		// the next kernel to answer the hello with (acpifacts.go): that kernel
+		// may have been given the table pages as memory.
+		initrds := []string{initrd}
+		facts := cpioNewc(strings.TrimPrefix(handedACPIPath, "/"), 0o100644, []byte(strings.Join(acpiFacts(), "\n")+"\n"+handedNotes(notes)))
+		if p := filepath.Join(filepath.Dir(initrd), "envmove-acpi.cpio"); os.WriteFile(p, facts, 0o600) == nil {
+			initrds = append(initrds, p)
+		} else {
+			say("this machine's ACPI facts could not be handed to the next kernel; it reads its own tables")
+		}
 		say("starting the moving system's own kernel")
-		if err := rekexec(formatMap(here), kernel, cmdline, []string{initrd}, false); err != nil {
+		if err := rekexec(formatMap(here), kernel, cmdline, initrds, false); err != nil {
 			say("kexec: %v", err)
 			for _, f := range []string{"/proc/sys/kernel/kexec_load_disabled", "/sys/kernel/security/lockdown", "/proc/sys/kernel/kexec_load_limit_reboot"} {
 				b, _ := os.ReadFile(f)
@@ -394,6 +439,9 @@ func handOver(to, token, kernel, initrd, cmdline string) error {
 	c.(*net.TCPConn).CloseWrite()
 	c.SetReadDeadline(time.Now().Add(60 * time.Second))
 	ack, _ := bufio.NewReader(c).ReadString('\n')
+	if why, ok := strings.CutPrefix(strings.TrimSpace(ack), "REFUSED "); ok {
+		return handRefused(why)
+	}
 	if ack != "TAKEN\n" {
 		return fmt.Errorf("the generic receiver did not confirm the hand-over (%q)", strings.TrimSpace(ack))
 	}
@@ -462,6 +510,7 @@ func netFromConfig(addr, gw, mac string) (string, error) {
 // the receiver, set up from the command line.
 func rxInit() {
 	earlyMounts()
+	consoleToKmsg()
 	a := cmdlineArgs()
 	fmt.Println("envmove: receiver starting in the moving system's own kernel")
 	ownDrivers()
@@ -502,6 +551,50 @@ func rxInit() {
 	halt()
 }
 
+// consoleToKmsg sends what the receiver prints into the kernel's log, which
+// every console shows. A first process prints to /dev/console, which is the
+// LAST console= of the command line (tty0 for the receiver), and after the
+// hand-over on an EFI VM that screen no longer changes: on 9 December 2026 a
+// receiver that never came up showed nothing anywhere, while the serial port
+// carried the kernel's own lines up to "Run /envmove as init process".
+func consoleToKmsg() {
+	k, err := os.OpenFile("/dev/kmsg", os.O_WRONLY, 0)
+	if err != nil {
+		return
+	}
+	if outputTo(k) != nil {
+		k.Close()
+	}
+}
+
+// heldStd keeps this program's own fd 1 and 2 once os.Stdout and os.Stderr
+// point elsewhere. Dropped, the collector closes them, and the next file or
+// connection opened takes their numbers: the frozen part, which is started
+// with fds 0, 1 and 2 as they are, then wrote its log into the sender's
+// connection and died of it (SIGPIPE) half-way through restoring (a real ESXi
+// host, 9 December 2026).
+var heldStd []*os.File
+
+// outputTo sends what this program prints, line by line, to k.
+func outputTo(k io.Writer) error {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	heldStd = append(heldStd, os.Stdout, os.Stderr)
+	os.Stdout, os.Stderr = w, w
+	go func() {
+		sc := bufio.NewScanner(r)
+		sc.Buffer(make([]byte, 4096), 1<<16)
+		for sc.Scan() {
+			if l := strings.TrimRight(sc.Text(), " "); l != "" {
+				k.Write([]byte("<5>" + l + "\n")) // notice: shown on a console at the default level
+			}
+		}
+	}()
+	return nil
+}
+
 // halt keeps a first process alive (its end would panic the kernel) and
 // leaves the console readable.
 func halt() {
@@ -531,7 +624,7 @@ func asInit() bool {
 
 // startReceiver hands this system's own kernel and a receiver initramfs to a
 // generic receiver, then waits until the receiver they start answers at to.
-func startReceiver(boot, token, initrd, extra, to string) error {
+func startReceiver(boot, token, initrd, extra, to string, cross bool) error {
 	kernel := "/boot/vmlinuz-" + release()
 	if _, err := os.Stat(kernel); err != nil {
 		return fmt.Errorf("this system's kernel is not at %s", kernel)
@@ -543,9 +636,11 @@ func startReceiver(boot, token, initrd, extra, to string) error {
 		}
 		fmt.Println("receiver: building a receiver initramfs for this kernel")
 		t0 := time.Now()
-		if err := mkrx(initrd); err != nil {
-			return err
+		word, err := mkrx(initrd)
+		if err != nil {
+			return fmt.Errorf("%v; nothing was frozen", err)
 		}
+		extra += " " + word
 		defer os.Remove(initrd)
 		fi, _ := os.Stat(initrd)
 		fmt.Printf("receiver: built (%d MiB) in %.0f s\n", fi.Size()>>20, time.Since(t0).Seconds())
@@ -558,17 +653,57 @@ func startReceiver(boot, token, initrd, extra, to string) error {
 	// the arriving system stays on the console; otherwise a hand-over that
 	// fails is silent from "Suspending console(s)" on (real ESXi hosts).
 	cmdline := "rdinit=/envmove envmove.role=rx envmove.port=" + port + " console=ttyS0,115200 console=tty0 no_console_suspend " + extra
+	// Between ESXi and Proxmox (-repoint), and for a system an earlier move
+	// left running no ACPI program (acpiOffAlready): the generic receiver then
+	// gives firmware pages the system uses as memory (firmwareFor), which is
+	// right only for a system that calls none of the new machine's firmware.
+	// A system that came to Proxmox from ESXi keeps ESXi's memory map, and
+	// moving it on to another Proxmox cluster met the same OVMF pages its
+	// first move did ("the page at 0x7de17000 cannot be taken out of use
+	// here", M020c, 10 December 2026). A system that still runs its own
+	// platform's ACPI program, between two hosts of one kind, goes without it,
+	// as the lab proved those moves.
+	if ram := lowRAM(); (cross || acpiOffAlready()) && ram != "" {
+		cmdline += " envmove.sram=" + ram // the generic receiver's, so it can give firmware pages as memory
+	} else if ram != "" {
+		// Between two hosts of one kind, with the system still running this
+		// platform's ACPI program, only the bottom of SeaBIOS's block may go,
+		// below all its tables (F133, firmwareEdgeFor): a new VM with one CD
+		// drive more than the VM the system started in has its memory end a
+		// page lower ("the page at 0x7ffcf000 cannot be taken out of use
+		// here", FI2, 11 December 2026).
+		cmdline += " envmove.sram=" + ram + " envmove.keepfw=1"
+	}
 	_ = host
 	fmt.Println("receiver: handing this system's kernel to the generic receiver at", boot)
-	// The target may still be starting: try for a while before giving up.
+	// The target may still be starting: try for a while before giving up. A
+	// receiver whose card never answers on the transfer network is not still
+	// starting: the two VMs are not on one network. That was ten minutes of
+	// silence and "did not come up" (seen 9 December 2026, a test switch that
+	// dropped a nested hypervisor's guest); it is said, and said early.
 	t1 := time.Now()
+	ip, _, _ := net.SplitHostPort(boot) // boot is "address:port"
+	heard, said := false, time.Duration(0)
 	for {
 		err := handOver(boot, token, kernel, initrd, cmdline)
 		if err == nil {
 			break
 		}
-		if time.Since(t1) > 10*time.Minute {
-			return err
+		heard = heard || arpSeen(ip)
+		waited := time.Since(t1)
+		if stop, line := handOverStop(err, heard, waited, ip); stop != nil {
+			if line != "" {
+				fmt.Println(line)
+			}
+			return stop
+		}
+		if waited-said >= 30*time.Second {
+			said = waited
+			state := "its card answers, its kernel does not yet"
+			if !heard {
+				state = "its card has not answered on the transfer network yet"
+			}
+			fmt.Printf("receiver: waiting for the target after %.0f s: %s (%v)\n", waited.Seconds(), state, err)
 		}
 		time.Sleep(3 * time.Second)
 	}
@@ -588,7 +723,11 @@ func startReceiver(boot, token, initrd, extra, to string) error {
 		}
 		time.Sleep(2 * time.Second)
 	}
-	return errors.New("the receiver did not come up on the target within 10 minutes")
+	// Said as the move's reason (vmmove.stopped_first): a receiver that stopped
+	// on the way answers nobody, and its console is the only place that says
+	// why (M021b, 10 December 2026: its kernel crashed letting go of a device).
+	return errors.New("the receiver did not come up on the target within 10 minutes: it stopped or could not " +
+		"start there, and only the new VM's console says where (open it during another try); nothing was frozen")
 }
 
 // cardMAC is the address of the card the settings name, or of the first card.
@@ -613,32 +752,92 @@ func cardMAC(mac string) string {
 var rxDrivers = []string{"vmw_pvscsi", "vmxnet3", "virtio_pci", "virtio_scsi", "virtio_blk", "virtio_net",
 	"nvme", "ahci", "ata_piix", "sd_mod", "sr_mod", "e1000", "e1000e", "mptsas", "mptspi", "sym53c8xx", "megaraid_sas", "isofs"}
 
+// rxOptional are put in the receiver initramfs when this kernel has them, and
+// the move does not wait on them: msr, the device through which the receiver
+// asks this machine's processor which saved registers it takes (msrs.go, F138).
+var rxOptional = []string{"msr"}
+
 // mkrx builds a receiver initramfs for this very kernel, with this system's
-// own tool for it, and puts envmove into it as /envmove.
-func mkrx(out string) error {
+// own tool for it, and puts envmove into it as /envmove. It returns the
+// command-line word naming the network drivers that receiver will have, and
+// refuses when the tool left out a driver it was asked for (F65, rxmods.go).
+func mkrx(out string) (string, error) {
 	kver := release()
 	base := out + ".base"
 	defer os.Remove(base)
+	mods := "/lib/modules/" + kver
+	dep, err := os.ReadFile(mods + "/modules.dep")
+	if err != nil {
+		return "", fmt.Errorf("this kernel's list of modules cannot be read (%v), so its receiver's drivers cannot be chosen", err)
+	}
+	builtin, _ := os.ReadFile(mods + "/modules.builtin") // none listed: none built in
+	files, inKernel := kernelModules(string(dep), string(builtin))
+	// Only what this kernel has as files is asked for: a name the tool cannot
+	// install stopped dracut 049 at that name, silently.
+	add, builtIn, _ := rxPlan(rxDrivers, files, inKernel)
+	// Asked for last, so that a name the tool stops at can only cost these,
+	// and never checked for: the move does not depend on them.
+	opt, _, _ := rxPlan(rxOptional, files, inKernel)
+	ask := append(append([]string(nil), add...), opt...)
 	var cmd *exec.Cmd
+	var lister string
 	if p, err := exec.LookPath("dracut"); err == nil {
 		cmd = exec.Command(p, "--force", "--no-hostonly", "--no-hostonly-cmdline", "--no-early-microcode",
-			"-m", "base kernel-modules", "--add-drivers", strings.Join(rxDrivers, " "), "--kver", kver, base)
+			"-m", "base kernel-modules", "--add-drivers", strings.Join(ask, " "), "--kver", kver, base)
+		lister = "lsinitrd"
 	} else if p, err := exec.LookPath("mkinitramfs"); err == nil {
-		cmd = exec.Command(p, "-o", base, kver) // Debian and Ubuntu keep MODULES=most: every common driver
+		// The system's own settings, with every common driver and these named
+		// besides: with MODULES=dep there it keeps only this machine's drivers.
+		conf, err := os.MkdirTemp("", "envmove-rxconf")
+		if err != nil {
+			return "", err
+		}
+		defer os.RemoveAll(conf)
+		if b, err := exec.Command("cp", "-a", "/etc/initramfs-tools/.", conf).CombinedOutput(); err != nil {
+			return "", fmt.Errorf("copying /etc/initramfs-tools: %v: %s", err, strings.TrimSpace(string(b)))
+		}
+		os.MkdirAll(conf+"/conf.d", 0o755)
+		if err := os.WriteFile(conf+"/conf.d/zz-envmove-receiver", []byte("MODULES=most\n"), 0o644); err != nil {
+			return "", err
+		}
+		f, err := os.OpenFile(conf+"/modules", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			return "", err
+		}
+		f.WriteString("\n" + strings.Join(ask, "\n") + "\n")
+		f.Close()
+		cmd = exec.Command(p, "-d", conf, "-o", base, kver)
+		lister = "lsinitramfs"
 	} else {
-		return errors.New("neither dracut nor mkinitramfs is here to build a receiver initramfs")
+		return "", errors.New("neither dracut nor mkinitramfs is here to build a receiver initramfs")
 	}
+	tool := filepath.Base(cmd.Path)
 	cmd.Stdout, cmd.Stderr = nil, nil
 	if b, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s: %v: %s", cmd.Path, err, strings.TrimSpace(string(b))[max(0, len(b)-400):])
+		return "", fmt.Errorf("%s: %v: %s", tool, err, strings.TrimSpace(string(b))[max(0, len(b)-400):])
 	}
+	// The tool's word for it is not enough (dracut 049 said nothing): the
+	// image is listed, and every driver asked for must be in it.
+	listing, err := exec.Command(lister, base).Output()
+	if err != nil {
+		return "", fmt.Errorf("%s cannot list the receiver initramfs %s built (%v), so whether it holds the drivers the new VM needs is not known", lister, tool, err)
+	}
+	have := imageModules(string(listing))
+	if miss := missingFrom(add, have); len(miss) > 0 {
+		return "", fmt.Errorf("the receiver initramfs %s built leaves out %s, which this kernel has and the new VM may need, and %s did not say so", tool, strings.Join(miss, ", "), tool)
+	}
+	word := netsWord(have, builtIn)
+	if word == "" {
+		return "", fmt.Errorf("this kernel has no driver for any network card ESXi or Proxmox gives a VM (%s)", strings.Join(rxNetDrivers, ", "))
+	}
+	fmt.Printf("receiver: its network drivers: %s\n", strings.TrimPrefix(word, netsKey))
 	img, err := os.ReadFile(base)
 	if err != nil {
-		return err
+		return "", err
 	}
 	self, err := os.ReadFile("/proc/self/exe")
 	if err != nil {
-		return err
+		return "", err
 	}
 	// The kernel looks for the next archive only at a four-byte boundary, and
 	// a compressed image ends wherever it ends: zeros in between are skipped.
@@ -646,29 +845,78 @@ func mkrx(out string) error {
 		img = append(img, 0)
 	}
 	img = append(img, cpioNewc("envmove", 0o100755, self)...)
-	return os.WriteFile(out, img, 0o600)
+	return word, os.WriteFile(out, img, 0o600)
 }
 
-// cpioNewc is a one-file cpio archive (newc), appended after an initramfs.
-func cpioNewc(name string, mode uint32, data []byte) []byte {
-	var b []byte
-	pad := func() {
-		for len(b)%4 != 0 {
-			b = append(b, 0)
+// cardDriver is the driver of a network card, by the card's name: for a
+// VirtIO card that is the VirtIO device's (virtio_net), not the PCI one's.
+func cardDriver(name string) string {
+	t, err := os.Readlink("/sys/class/net/" + name + "/device/driver")
+	if err != nil {
+		return ""
+	}
+	return filepath.Base(t)
+}
+
+// senderRAM takes the moving system's memory below 4 GiB out of the command
+// line it handed over (envmove.sram=START-END,...), and returns the rest.
+func senderRAM(cmdline string) ([]span, string) {
+	var need []span
+	var rest []string
+	for _, f := range strings.Fields(cmdline) {
+		v, ok := strings.CutPrefix(f, "envmove.sram=")
+		if !ok {
+			rest = append(rest, f)
+			continue
+		}
+		for _, p := range strings.Split(v, ",") {
+			var a, b uint64
+			if _, err := fmt.Sscanf(p, "%x-%x", &a, &b); err == nil && b >= a {
+				need = append(need, span{a, b, 1})
+			}
 		}
 	}
-	entry := func(ino uint32, name string, mode uint32, data []byte) {
-		n := name + "\x00"
-		b = append(b, fmt.Sprintf("070701%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X",
-			ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(n), 0)...)
-		b = append(b, n...)
-		pad()
-		b = append(b, data...)
-		pad()
+	return need, strings.Join(rest, " ")
+}
+
+// lowRAM is this system's memory below 4 GiB, for the receiver's senderRAM.
+func lowRAM() string {
+	m, err := readMemmap()
+	if err != nil {
+		return ""
 	}
-	entry(1, name, mode, data)
-	entry(2, "TRAILER!!!", 0, nil)
-	return b
+	var parts []string
+	for _, r := range m {
+		if r.Type == 1 && r.Start < 1<<32 {
+			parts = append(parts, fmt.Sprintf("%x-%x", r.Start, min(r.End, 1<<32-1)))
+		}
+	}
+	s := strings.Join(parts, ",")
+	if len(s) > 2000 { // the hand-over's command line holds 4096 bytes, and the rest is needed too
+		return ""
+	}
+	return s
+}
+
+// withFirmwareFor gives the next kernel, as memory, the firmware's pages the
+// moving system uses as memory (see firmwareFor) and says which; true when
+// that took this machine's ACPI tables or NVS (acpiGiven).
+func withFirmwareFor(m []region, need []span, say func(string, ...any)) ([]region, bool) {
+	sp := make([]span, len(m))
+	for i, r := range m {
+		sp[i] = span{r.Start, r.End, r.Type}
+	}
+	_, err := os.Stat("/sys/firmware/efi") // started by UEFI, or by a BIOS (firmwareFor)
+	efi := err == nil
+	out, given := firmwareFor(sp, need, efi)
+	for _, g := range given {
+		say("memory: the firmware's %#x-%#x is given to the moving system as memory, which it is there (this firmware's ACPI and runtime services are not called by it)", g.Start, g.End)
+	}
+	res := make([]region, len(out))
+	for i, r := range out {
+		res[i] = region{r.Start, r.End, r.Kind}
+	}
+	return res, acpiGiven(sp, given) || biosBlockGiven(sp, given)
 }
 
 // withLonePages gives the next kernel the firmware's lone NVS pages as memory

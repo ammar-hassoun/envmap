@@ -185,7 +185,8 @@ def _ms(ms) -> str:
 _J_FIELDS = ("name,url,color,inQueue,queueItem[why],"
              "healthReport[score,description],"
              "lastBuild[number,building,result,timestamp,duration,url,"
-             "actions[lastBuiltRevision[branch[name]],parameters[name,value]]],"
+             "actions[lastBuiltRevision[branch[name]],parameters[name,value],"
+             "causes[shortDescription,userName]]],"
              "lastSuccessfulBuild[number,timestamp],"
              "lastFailedBuild[number,timestamp]")
 
@@ -316,6 +317,9 @@ def _jenkins_job(j: dict, name: str, folder: str = "", base: str = "") -> dict:
     if queued:
         status = "pending"
     ok, bad = j.get("lastSuccessfulBuild") or {}, j.get("lastFailedBuild") or {}
+    # who or what started the last build: a person's name when one pressed it,
+    # else Jenkins's own words ("Started by an SCM change", "Started by timer")
+    cause = next((c for a in (b.get("actions") or []) for c in ((a or {}).get("causes") or [])), {})
     health = None
     for h in (j.get("healthReport") or []):
         if isinstance(h.get("score"), int):
@@ -338,7 +342,29 @@ def _jenkins_job(j: dict, name: str, folder: str = "", base: str = "") -> dict:
             # Jenkins pipeline had no way to be asked about its stages and the
             # button sat disabled.
             "ref": _rebase(b.get("url", ""), base),
-            "stages": [], "views": [], "queued": queued, "queue_why": why}
+            "stages": [], "views": [], "queued": queued, "queue_why": why,
+            "author": (cause.get("userName") or "").strip(),
+            "cause": (cause.get("shortDescription") or "").strip()}
+
+
+def _jenkins_url(conn: dict, ref: str) -> str:
+    """A Jenkins build address put on the connection's own host, or refused.
+
+    THE TOKEN GOES WHERE THIS POINTS. The stage strip, the log window and the
+    pipeline hall's log all take the build's address from the browser (`ref`)
+    and send the stored user and API token with it, and `ref` was used as it
+    came: `/pipelines/3d/log.json?ref=https://anywhere/` handed the token to
+    any host, for anyone who may read pipelines (SEC-38, 6 December 2026). A
+    genuine `ref` is the build URL this module already rebased onto the
+    connection (see `_rebase` in the job rows), so rebasing again changes
+    nothing for it and takes every other host away."""
+    base = (conn.get("base_url") or "").strip()
+    if not base or not ref:
+        raise CIError("this Jenkins connection has no address to read the build from")
+    url = _rebase(ref, base)
+    if urllib.parse.urlsplit(url).netloc.lower() != urllib.parse.urlsplit(base).netloc.lower():
+        raise CIError("that build address is not on this Jenkins connection")
+    return url
 
 
 def _rebase(url: str, base: str) -> str:
@@ -943,6 +969,7 @@ def _jenkins_run_stages(c: dict, ref: str) -> list[dict]:
     """
     verify = not c.get("skip_tls")
     auth = _basic(c.get("username", ""), c["token"])
+    ref = _jenkins_url(c, ref)
     try:
         doc = _get(ref.rstrip("/") + "/wfapi/describe", auth, verify)
     except CIError as e:
@@ -969,7 +996,8 @@ def _jenkins_run_stages(c: dict, ref: str) -> list[dict]:
     if failed_at:
         row, url = failed_at
         try:
-            detail = _get(url.rstrip("/") + "/describe", auth, verify)
+            # the stage's own link is Jenkins' answer: it goes on the same host
+            detail = _get(_jenkins_url(c, url).rstrip("/") + "/describe", auth, verify)
             for node in (detail.get("stageFlowNodes") or []):
                 row["steps"].append({
                     "name": (node.get("parameterDescription")
@@ -1301,7 +1329,7 @@ def run_jobs(conn: dict, ref: str) -> list[dict]:
     if kind == "jenkins":
         # a Jenkins build is one console, so it is one "job"
         return [{"id": "console", "name": "Console output", "status": "",
-                 "duration": "", "url": f"{ref.rstrip('/')}/console"}]
+                 "duration": "", "url": f"{_jenkins_url(conn, ref).rstrip('/')}/console"}]
     return []
 
 
@@ -1397,7 +1425,7 @@ def _fetch_log(conn: dict, ref: str, job: str) -> str:
                          f"/pipelines/{uuid}/steps/{job}/log",
                          _bb_auth(conn), verify)
     if kind == "jenkins":
-        return _get_text(f"{ref.rstrip('/')}/consoleText",
+        return _get_text(f"{_jenkins_url(conn, ref).rstrip('/')}/consoleText",
                          _basic(conn.get("username", ""), conn.get("token", "")),
                          verify)
     raise CIError(f"{kind or 'this provider'} has no log reader here yet")

@@ -489,12 +489,23 @@ function make(canvas) {
      `heroes`: their colours and what they wear are read from there, never kept here). The figure is this engine's
      design on the view's skeleton: the same hips, knees, shoulders and elbows at the same lengths, so the walk, a
      seat on a ride, a blow and each role's own move all land as they were worked out, and what a hand holds sits in
-     the hand. A body with a shape to it, a face that looks at you, and each role known by its head and its clothes. */
+     the hand.
+
+     Since 0.7.86 every person is a robot (asked for on 25 November 2026, with a picture: glossy white toy robots with
+     a dark visor, glowing eyes and round ear pods, each dressed for its job). One body for all eight, white shell on
+     graphite joints, and the role told by its colour (the chest plate, the boots) and by what it wears: DevOps a
+     headset, DevSecOps a knight's helmet, plume and a shield on its arm, NOC a headset with a heartbeat on its chest, the
+     network engineer a hard hat with a lamp, the CEO a top hat and a tie, the project manager an antenna with a flag,
+     QA a cap and round goggles, the DBA square glasses and a database on its chest. What each carries (the laptop,
+     the magnifying glass, the mug) is still the view's, in the hand where it always was. */
   const cast = {};
   const buildFigure = (() => {
     const col = (c, rough = 0.62, metal = 0.02) => new THREE.MeshStandardMaterial({ color: new THREE.Color().setRGB(c[0], c[1], c[2], THREE.SRGBColorSpace), roughness: rough, metalness: metal });
+    const gloss = (c, rough = 0.24) => new THREE.MeshPhysicalMaterial({ color: new THREE.Color().setRGB(c[0], c[1], c[2], THREE.SRGBColorSpace), roughness: rough, metalness: 0.04, clearcoat: 1, clearcoatRoughness: 0.12 });
     const shine = (hexv, k) => new THREE.MeshBasicMaterial({ color: new THREE.Color(hexv).multiplyScalar(k) });
     const BALL = new THREE.SphereGeometry(0.5, 28, 20), CARD = new THREE.BoxGeometry(1, 1, 1), ring = (r, t, arc) => new THREE.TorusGeometry(r, t, 10, 30, arc || Math.PI * 2), rod = (r, len) => new THREE.CapsuleGeometry(r, len, 6, 12);
+    const DRUM = new THREE.CylinderGeometry(0.5, 0.5, 1, 28);
+    const KNIGHT = new THREE.SphereGeometry(0.5, 28, 14, 0, Math.PI * 2, 0, Math.PI * 0.46);      // the top of a helmet, to sit over the white one
     const put = (g, geo, mat, x, y, z, sx = 1, sy = sx, sz = sx, rx = 0, ry = 0, rz = 0) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.scale.set(sx, sy, sz); m.rotation.set(rx, ry, rz); g.add(m); return m; };
     const taper = (r0, r1, len) => {      // a limb: round at its joint, narrowing to the next, hanging from where it turns
       const pts = []; for (let i = 0; i <= 8; i++) { const a = i / 8 * Math.PI / 2; pts.push(new THREE.Vector2(Math.sin(a) * r0, Math.cos(a) * r0)); }
@@ -502,65 +513,77 @@ function make(canvas) {
       return new THREE.LatheGeometry(pts.reverse(), 22);
     };
     const turned = (profile, flat) => { const geo = new THREE.LatheGeometry(profile.map(([r, y]) => new THREE.Vector2(r, y)), 30); geo.scale(1, 1, flat); return geo; };
-    const HIPS = turned([[0, 0.78], [0.15, 0.8], [0.19, 0.88], [0.185, 0.97], [0, 0.99]], 0.74), CHEST = turned([[0, 0.93], [0.175, 0.95], [0.17, 1.08], [0.2, 1.22], [0.235, 1.36], [0.2, 1.46], [0.09, 1.52], [0, 1.53]], 0.72);
-    const THIGH = taper(0.105, 0.085, 0.4), SHIN = taper(0.085, 0.068, 0.34), UPPER = taper(0.088, 0.072, 0.3), LOWER = taper(0.07, 0.058, 0.26), HOOD = new THREE.SphereGeometry(0.29, 28, 18, Math.PI / 2 + 0.9, Math.PI * 2 - 1.8);
+    // a round shell of a body: wider at the chest than a person's, and no waist to speak of
+    const HIPS = turned([[0, 0.76], [0.16, 0.78], [0.2, 0.86], [0.2, 0.95], [0, 0.98]], 0.8), CHEST = turned([[0, 0.92], [0.19, 0.94], [0.235, 1.04], [0.255, 1.2], [0.25, 1.36], [0.205, 1.47], [0.1, 1.525], [0, 1.53]], 0.82);
+    const THIGH = taper(0.12, 0.105, 0.4), SHIN = taper(0.105, 0.095, 0.34), UPPER = taper(0.1, 0.088, 0.3), LOWER = taper(0.088, 0.08, 0.26);      // chunkier than a person's: a toy, not a mannequin
+    const WHITE = [0.93, 0.94, 0.96], GRAPHITE = [0.15, 0.16, 0.2];
     return (L) => {
-      const g = new THREE.Group(), kit = L.kit, dim = (c, k) => [c[0] * k, c[1] * k, c[2] * k];
-      const skin = col(L.skin, 0.55), hair = col(L.hair, 0.72), top = col(L.top), legs = col(L.legs), shoe = col(L.shoes, 0.5), sleeve = col(L.arm || L.top), fore = col(L.arm || L.skin, L.arm ? 0.62 : 0.55);
-      const white = col([0.93, 0.94, 0.96], 0.5), ink = col([0.05, 0.05, 0.06], 0.4), red = col([0.82, 0.14, 0.16]), wood = col([0.55, 0.36, 0.2]), brow = col(kit === 'ceo' || kit === 'dba' ? [0.45, 0.45, 0.48] : L.hair, 0.7);
-      put(g, HIPS, legs, 0, 0, 0); put(g, CHEST, top, 0, 0, 0); put(g, BALL, skin, 0, 1.52, 0, 0.13, 0.14, 0.13);
+      const g = new THREE.Group(), kit = L.kit;
+      const shell = gloss(WHITE), joint = col(GRAPHITE, 0.4, 0.35), tone = gloss(L.top, 0.3), boot = gloss(L.legs, 0.34), sole = col(L.shoes, 0.5), trim = gloss(L.arm || L.top, 0.3);
+      const glass = new THREE.MeshPhysicalMaterial({ color: 0x06080d, roughness: 0.1, metalness: 0.25, clearcoat: 1, clearcoatRoughness: 0.04 });
+      const eye = shine(kit === 'sec' ? 0x39ff9c : 0x5cf0ff, 1.45), ink = col([0.05, 0.05, 0.06], 0.4), red = gloss([0.82, 0.14, 0.16]);
+      // the body: a white shell on a graphite waist, its role's colour on the chest plate, and a light on it
+      put(g, HIPS, shell, 0, 0, 0); put(g, CHEST, shell, 0, 0, 0);
+      put(g, BALL, tone, 0, 1.25, 0.178, 0.22, 0.2, 0.08); put(g, BALL, eye, 0.055, 1.3, 0.215, 0.035, 0.035, 0.02);
+      put(g, ring(0.205, 0.022), joint, 0, 0.94, 0, 1, 0.8, 1, Math.PI / 2); put(g, rod(0.065, 0.05), joint, 0, 1.52, 0);
       const limb = (x, y, len, upGeo, upMat, lowGeo, lowMat) => { const a = new THREE.Group(), b = new THREE.Group(); a.position.set(x, y, 0); a.rotation.order = 'ZXY'; b.position.y = -len; a.add(new THREE.Mesh(upGeo, upMat), b); b.add(new THREE.Mesh(lowGeo, lowMat)); g.add(a); return [a, b]; };
-      const legL = limb(-0.1, 0.86, 0.4, THIGH, legs, SHIN, legs), legR = limb(0.1, 0.86, 0.4, THIGH, legs, SHIN, legs), armL = limb(-0.27, 1.42, 0.3, UPPER, sleeve, LOWER, fore), armR = limb(0.27, 1.42, 0.3, UPPER, sleeve, LOWER, fore);
-      [legL, legR].forEach(([, shin]) => { put(shin, BALL, shoe, 0, -0.4, 0.055, 0.17, 0.12, 0.31); put(shin, BALL, white, 0, -0.445, 0.055, 0.165, 0.045, 0.305); });      // a shoe, on its sole
-      [armL, armR].forEach(([, low], i) => { put(low, BALL, skin, 0, -0.31, 0, 0.125, 0.14, 0.125); put(low, BALL, skin, (i ? -1 : 1) * 0.05, -0.29, 0.035, 0.05); });      // a hand, and its thumb
-      // the head nods on the neck: a face first, then what the role wears on it
-      const neck = new THREE.Group(), H = 0.27; neck.position.y = 1.5; g.add(neck);
-      put(neck, BALL, skin, 0, H, 0, 0.46, 0.48, 0.45);
+      const legL = limb(-0.1, 0.86, 0.4, THIGH, shell, SHIN, shell), legR = limb(0.1, 0.86, 0.4, THIGH, shell, SHIN, shell), armL = limb(-0.27, 1.42, 0.3, UPPER, shell, LOWER, shell), armR = limb(0.27, 1.42, 0.3, UPPER, shell, LOWER, shell);
+      [legL, legR].forEach(([hip, shin]) => {      // a graphite knee, and a chunky boot in the role's colour on its sole
+        put(hip, BALL, joint, 0, 0, 0, 0.2); put(shin, BALL, joint, 0, 0, 0, 0.17);
+        put(shin, BALL, boot, 0, -0.38, 0.05, 0.25, 0.18, 0.36); put(shin, BALL, sole, 0, -0.445, 0.05, 0.24, 0.05, 0.35);
+      });
+      [armL, armR].forEach(([shoulder, low]) => {      // a shoulder cap, an elbow, and a round graphite mitt
+        put(shoulder, BALL, trim, 0, 0, 0, 0.22); put(low, BALL, joint, 0, 0, 0, 0.17); put(low, BALL, joint, 0, -0.31, 0, 0.17, 0.17, 0.17);
+      });
+      // the head nods on the neck: a big white helmet, a dark visor across most of its face, two glowing eyes and a small
+      // smile on the glass, and a pod each side ringed in the role's colour (a cyan ring there read as a third eye)
+      const neck = new THREE.Group(), H = 0.33; neck.position.y = 1.5; g.add(neck);
+      put(neck, BALL, shell, 0, H, 0, 0.7, 0.62, 0.64);
+      put(neck, BALL, glass, 0, H - 0.01, 0.1, 0.56, 0.44, 0.48);
       for (const s of [-1, 1]) {
-        put(neck, BALL, white, s * 0.088, H + 0.02, 0.185, 0.11, 0.13, 0.07); put(neck, BALL, ink, s * 0.088, H + 0.015, 0.208, 0.06, 0.075, 0.04);
-        put(neck, BALL, shine(0xffffff, 1.5), s * 0.1, H + 0.042, 0.226, 0.018); put(neck, BALL, brow, s * 0.088, H + 0.108, 0.196, 0.1, 0.024, 0.035, 0, 0, -s * 0.14);
-        put(neck, BALL, skin, s * 0.228, H, 0, 0.06, 0.11, 0.08);
+        put(neck, BALL, eye, s * 0.105, H + 0.025, 0.322, 0.085, 0.11, 0.03, 0, s * 0.3, 0);
+        put(neck, BALL, joint, s * 0.34, H, 0, 0.1, 0.2, 0.2); put(neck, ring(0.06, 0.014), trim, s * 0.39, H, 0, 1, 1, 1, 0, Math.PI / 2, 0);
       }
-      put(neck, BALL, col(dim(L.skin, 0.9), 0.55), 0, H - 0.045, 0.226, 0.05, 0.055, 0.05); put(neck, ring(0.055, 0.011, Math.PI), col([0.42, 0.15, 0.15]), 0, H - 0.092, 0.198, 1, 1, 1, 0, 0, Math.PI);
-      if (kit !== 'sec' && kit !== 'dba') { put(neck, BALL, hair, 0, H + 0.075, -0.03, 0.5, 0.36, 0.5); put(neck, BALL, hair, 0, H - 0.02, -0.11, 0.46, 0.4, 0.3); }
-      const lanyard = (cord) => { for (const s of [-1, 1]) put(g, rod(0.007, 0.28), cord, s * 0.05, 1.33, 0.158, 1, 1, 1, -0.12, 0, s * 0.19); put(g, CARD, white, 0, 1.14, 0.165, 0.1, 0.13, 0.012); put(g, CARD, top, 0, 1.16, 0.172, 0.06, 0.04, 0.006); };
-      if (kit === 'devops') {             // unruly hair and a short beard; a hoodie with its hood down, a pocket, drawstrings, headphones round the neck
-        [[0.07, 0.2, 0.06, 0.16], [-0.09, 0.19, 0, 0.15], [0, 0.21, -0.08, 0.15]].forEach(([x, y, z, r]) => put(neck, BALL, hair, x, H + y, z, r));
-        put(neck, BALL, col(dim(L.hair, 1.2), 0.75), 0, H - 0.13, 0.09, 0.36, 0.2, 0.26);
-        put(g, BALL, top, 0, 1.47, -0.13, 0.38, 0.17, 0.22); put(g, BALL, col(dim(L.top, 0.8)), 0, 1.12, 0.13, 0.26, 0.11, 0.06);
-        for (const s of [-1, 1]) { put(g, rod(0.008, 0.14), white, s * 0.05, 1.34, 0.162); put(g, BALL, ink, s * 0.14, 1.5, 0.03, 0.09, 0.11, 0.11); }
-        put(g, ring(0.14, 0.02), ink, 0, 1.5, 0, 1, 1, 1, Math.PI / 2);
-      } else if (kit === 'sec') {         // the hood is up, and the glasses glow; a shield on the chest, pockets on the trousers
-        const up = col(L.top); up.side = THREE.DoubleSide; put(neck, HOOD, up, 0, H + 0.01, -0.02); put(neck, BALL, top, 0, H + 0.21, 0.09, 0.36, 0.14, 0.22); put(g, BALL, top, 0, 1.5, -0.12, 0.4, 0.2, 0.26);
-        for (const s of [-1, 1]) put(neck, BALL, shine(0x33ff99, 1.25), s * 0.088, H + 0.02, 0.222, 0.11, 0.085, 0.02);
-        put(neck, CARD, ink, 0, H + 0.025, 0.224, 0.07, 0.014, 0.012); put(g, BALL, shine(0x33d880, 1.3), 0.11, 1.33, 0.162, 0.11, 0.13, 0.03);
-        [legL, legR].forEach(([thigh], i) => put(thigh, BALL, col(dim(L.legs, 0.85)), (i ? 1 : -1) * 0.05, -0.2, 0.05, 0.1, 0.14, 0.09));
-      } else if (kit === 'noc') {         // a side parting under a headset with its microphone; a collar, and a badge on a lanyard
-        put(neck, BALL, hair, 0.05, H + 0.17, 0.07, 0.28, 0.1, 0.18, 0, 0, 0.2);
-        put(neck, ring(0.245, 0.02, Math.PI), ink, 0, H, 0); for (const s of [-1, 1]) put(neck, BALL, ink, s * 0.245, H - 0.01, 0, 0.07, 0.15, 0.14);
-        put(neck, rod(0.008, 0.17), ink, 0.2, H - 0.1, 0.1, 1, 1, 1, 1.1, 0, 0.35); put(neck, BALL, ink, 0.13, H - 0.15, 0.2, 0.05);
-        put(g, ring(0.11, 0.028), white, 0, 1.49, 0.01, 1, 1, 1, Math.PI / 2); lanyard(red);
-      } else if (kit === 'net') {         // a cap with a peak; a vest whose stripes shine, a tool belt with a pouch, a coil of cable on the shoulder
-        const cap = col([0.14, 0.2, 0.42], 0.6); put(neck, BALL, cap, 0, H + 0.1, 0, 0.5, 0.34, 0.5); put(neck, BALL, cap, 0, H + 0.085, 0.24, 0.34, 0.05, 0.28); put(neck, CARD, white, 0, H + 0.15, 0.235, 0.09, 0.07, 0.02);
-        for (const [y, r] of [[1.14, 0.198], [1.31, 0.228]]) put(g, ring(r, 0.02), shine(0xffffff, 1.05), 0, y, 0, 1, 0.74, 1, Math.PI / 2);
-        put(g, rod(0.02, 0.3), col([0.2, 0.22, 0.3]), 0, 1.25, 0.156); put(g, ring(0.19, 0.03), wood, 0, 0.97, 0, 1, 0.76, 1, Math.PI / 2); put(g, BALL, wood, 0.15, 0.9, 0.11, 0.11, 0.14, 0.08);
-        put(g, ring(0.12, 0.028), col([0.15, 0.4, 0.95], 0.5), -0.3, 1.36, 0, 1, 1, 1, 0, Math.PI / 2);
-      } else if (kit === 'ceo') {         // hair swept back; a suit over a white shirt, a red tie with its knot, lapels, a pocket square
-        put(neck, BALL, hair, 0, H + 0.14, 0.02, 0.44, 0.16, 0.4, -0.25);
-        put(g, BALL, white, 0, 1.36, 0.135, 0.15, 0.3, 0.07); put(g, BALL, red, 0, 1.3, 0.162, 0.05, 0.26, 0.03); put(g, BALL, red, 0, 1.455, 0.158, 0.06, 0.05, 0.04);
-        for (const s of [-1, 1]) put(g, BALL, col([0.11, 0.14, 0.27]), s * 0.09, 1.36, 0.15, 0.08, 0.28, 0.04, 0, 0, -s * 0.28);
-        put(g, BALL, white, -0.14, 1.36, 0.16, 0.06, 0.03, 0.02);
-      } else if (kit === 'pm') {          // a bun and a fringe; a collar, a badge on a lanyard, and a watch worn where it can be seen
-        put(neck, BALL, hair, 0, H + 0.2, -0.13, 0.19); put(neck, BALL, hair, 0, H + 0.15, 0.12, 0.42, 0.12, 0.2);
-        put(g, ring(0.11, 0.028), white, 0, 1.49, 0.01, 1, 1, 1, Math.PI / 2); lanyard(col([0.2, 0.6, 0.4])); put(armR[1], ring(0.062, 0.016), ink, 0, -0.22, 0, 1, 1, 1, Math.PI / 2);
-      } else if (kit === 'qa') {          // a bob with a fringe, round glasses; a bug on the shirt
-        for (const s of [-1, 1]) { put(neck, BALL, hair, s * 0.19, H - 0.06, -0.02, 0.13, 0.36, 0.34); put(neck, ring(0.06, 0.009), ink, s * 0.088, H + 0.02, 0.226); }
-        put(neck, BALL, hair, 0, H + 0.15, 0.12, 0.42, 0.12, 0.2); put(neck, CARD, ink, 0, H + 0.025, 0.226, 0.06, 0.012, 0.01); put(g, BALL, shine(0x33d880, 1.15), 0, 1.32, 0.164, 0.12, 0.09, 0.03);
-      } else {                            // bald on top, grey at the sides, a beard, square glasses; a cardigan over a shirt, and a database on the pocket
-        for (const s of [-1, 1]) { put(neck, BALL, hair, s * 0.17, H + 0.02, -0.05, 0.12, 0.24, 0.3); put(neck, CARD, ink, s * 0.088, H + 0.02, 0.222, 0.105, 0.08, 0.012); put(neck, CARD, col([0.75, 0.85, 0.95], 0.2), s * 0.088, H + 0.02, 0.229, 0.082, 0.058, 0.008); }
-        put(neck, BALL, hair, 0, H - 0.01, -0.16, 0.34, 0.3, 0.14); put(neck, BALL, hair, 0, H - 0.135, 0.09, 0.34, 0.22, 0.26); put(neck, CARD, ink, 0, H + 0.025, 0.226, 0.06, 0.012, 0.01);
-        put(g, BALL, col([0.9, 0.86, 0.74]), 0, 1.3, 0.14, 0.16, 0.38, 0.06);
-        for (let k = 0; k < 3; k++) { put(g, BALL, wood, 0.1, 1.38 - k * 0.11, 0.158, 0.03); put(g, BALL, shine(0x59d9ff, 1.1), -0.12, 1.36 - k * 0.035, 0.158, 0.1, 0.022, 0.02); }
+      put(neck, ring(0.05, 0.011, Math.PI), eye, 0, H - 0.075, 0.328, 1, 0.8, 1, 0, 0, Math.PI);
+      const headset = (cups, mat) => { put(neck, ring(0.355, 0.026, Math.PI), mat, 0, H, 0); if (cups) for (const s of [-1, 1]) put(neck, BALL, mat, s * 0.36, H, 0, 0.13, 0.23, 0.23); };
+      const lanyard = (cord) => { for (const s of [-1, 1]) put(g, rod(0.007, 0.28), cord, s * 0.05, 1.33, 0.2, 1, 1, 1, -0.12, 0, s * 0.19); put(g, CARD, col(WHITE, 0.5), 0, 1.06, 0.225, 0.1, 0.13, 0.012); put(g, CARD, tone, 0, 1.08, 0.232, 0.06, 0.04, 0.006); };
+      if (kit === 'devops') {             // a headset in the role's colour, and a hood down at the back of the neck
+        headset(true, tone); put(g, BALL, tone, 0, 1.47, -0.15, 0.4, 0.17, 0.22);
+      } else if (kit === 'sec') {         // a knight: a silver helmet over the white one with a red plume, and a blue shield with a glowing tick on the arm
+        const steel = new THREE.MeshPhysicalMaterial({ color: 0xc9ced8, roughness: 0.22, metalness: 0.85, clearcoat: 0.6, clearcoatRoughness: 0.15 });
+        put(neck, KNIGHT, steel, 0, H, 0, 0.74, 0.66, 0.68); put(neck, CARD, steel, 0, H + 0.12, 0.28, 0.05, 0.22, 0.06);
+        put(neck, BALL, red, 0, H + 0.34, -0.04, 0.09, 0.2, 0.44); put(neck, CARD, steel, 0, H + 0.28, 0.0, 0.05, 0.06, 0.4);
+        const face = gloss([0.16, 0.36, 0.86]), rim = new THREE.MeshPhysicalMaterial({ color: 0xd8c27a, roughness: 0.3, metalness: 0.9 });
+        const shield = new THREE.Group(); shield.position.set(-0.13, -0.15, 0.04); shield.rotation.y = -0.85; armL[0].add(shield);      // turned to face forward
+        put(shield, BALL, face, 0, 0, 0, 0.045, 0.34, 0.27); put(shield, ring(0.15, 0.014), rim, -0.025, 0, 0, 0.9, 1.16, 1, 0, Math.PI / 2, 0);
+        put(shield, rod(0.016, 0.06), eye, -0.028, -0.03, -0.02, 1, 1, 1, 0.75, 0, 0); put(shield, rod(0.016, 0.13), eye, -0.028, 0.01, 0.03, 1, 1, 1, -0.6, 0, 0);
+      } else if (kit === 'noc') {         // a headset with its microphone, and a heartbeat running across a screen on the chest
+        headset(false, joint); put(neck, BALL, joint, 0.36, H - 0.01, 0, 0.13, 0.23, 0.23);
+        put(neck, rod(0.01, 0.2), joint, 0.3, H - 0.14, 0.16, 1, 1, 1, 1.1, 0, 0.35); put(neck, BALL, eye, 0.19, H - 0.2, 0.29, 0.05);
+        put(g, CARD, glass, 0, 1.2, 0.225, 0.24, 0.15, 0.02);
+        [[-0.09, 0], [-0.04, 0], [-0.015, 0.05], [0.01, -0.045], [0.035, 0.02], [0.08, 0]].forEach(([x, y]) => put(g, BALL, shine(0x39ff9c, 1.4), x, 1.2 + y, 0.238, 0.02));
+      } else if (kit === 'net') {         // a hard hat with a lamp on its brow, stripes that shine, and a coil of cable on the shoulder
+        const hat = gloss(L.top, 0.28); put(neck, BALL, hat, 0, H + 0.14, 0, 0.75, 0.48, 0.71); put(neck, BALL, hat, 0, H + 0.09, 0.03, 0.88, 0.06, 0.84); put(neck, CARD, hat, 0, H + 0.35, 0, 0.06, 0.04, 0.56);
+        put(neck, BALL, shine(0xfff0b8, 1.6), 0, H + 0.2, 0.355, 0.09, 0.08, 0.04);
+        for (const [y, r] of [[1.12, 0.215], [1.3, 0.25]]) put(g, ring(r, 0.02), shine(0xffffff, 1.05), 0, y, 0, 1, 0.8, 1, Math.PI / 2);
+        put(g, ring(0.12, 0.028), col([0.15, 0.4, 0.95], 0.5), -0.31, 1.38, 0, 1, 1, 1, 0, Math.PI / 2);
+      } else if (kit === 'ceo') {         // a top hat with a red band, and a red tie on a white shirt between navy lapels
+        const silk = gloss(L.top, 0.2); put(neck, DRUM, silk, 0, H + 0.45, 0, 0.38, 0.32, 0.38); put(neck, DRUM, silk, 0, H + 0.3, 0, 0.66, 0.03, 0.66); put(neck, DRUM, red, 0, H + 0.34, 0, 0.385, 0.06, 0.385);
+        put(g, BALL, col(WHITE, 0.5), 0, 1.36, 0.17, 0.15, 0.3, 0.07); put(g, BALL, red, 0, 1.3, 0.2, 0.05, 0.26, 0.03); put(g, BALL, red, 0, 1.455, 0.195, 0.06, 0.05, 0.04);
+        for (const s of [-1, 1]) put(g, BALL, tone, s * 0.09, 1.36, 0.185, 0.08, 0.28, 0.04, 0, 0, -s * 0.28);
+      } else if (kit === 'pm') {          // an antenna with a little flag on top, a badge on a lanyard, and a watch on the wrist
+        put(neck, rod(0.012, 0.2), joint, 0, H + 0.42, 0); put(neck, BALL, eye, 0, H + 0.54, 0, 0.06);
+        put(neck, CARD, gloss([0.2, 0.6, 0.4]), 0.075, H + 0.47, 0, 0.13, 0.08, 0.01);
+        lanyard(gloss([0.2, 0.6, 0.4])); put(armR[1], ring(0.072, 0.018), joint, 0, -0.22, 0, 1, 1, 1, Math.PI / 2);
+      } else if (kit === 'qa') {          // a cap in the role's colour, its peak forward, round goggles over the visor, and a bug on the chest
+        const cap = gloss(L.top, 0.36); put(neck, BALL, cap, 0, H + 0.13, -0.01, 0.72, 0.42, 0.68); put(neck, BALL, cap, 0, H + 0.11, 0.33, 0.5, 0.05, 0.36); put(neck, BALL, col(WHITE, 0.5), 0, H + 0.34, -0.01, 0.07);
+        for (const s of [-1, 1]) put(neck, ring(0.078, 0.013), ink, s * 0.105, H + 0.025, 0.334, 1, 1, 1, 0, s * 0.3, 0);
+        put(g, BALL, shine(0x33d880, 1.2), 0, 1.31, 0.22, 0.12, 0.09, 0.03); for (const s of [-1, 1]) put(g, rod(0.006, 0.08), ink, s * 0.07, 1.31, 0.225, 1, 1, 1, 0, 0, s * 1.2);
+      } else if (kit === 'dba') {         // square glasses over the visor, and a database, three glowing discs, on the chest
+        const lens = new THREE.MeshBasicMaterial({ color: 0xbfe4ff, transparent: true, opacity: 0.16, depthWrite: false });      // the eyes show through
+        for (const s of [-1, 1]) { put(neck, CARD, ink, s * 0.105, H + 0.025, 0.336, 0.15, 0.12, 0.012, 0, s * 0.3, 0); put(neck, CARD, lens, s * 0.105, H + 0.025, 0.34, 0.125, 0.095, 0.006, 0, s * 0.3, 0); }
+        put(neck, CARD, ink, 0, H + 0.035, 0.348, 0.06, 0.014, 0.01);
+        for (let k = 0; k < 3; k++) put(g, DRUM, shine(0x59d9ff, 1.1 + k * 0.1), 0, 1.13 + k * 0.065, 0.235, 0.16, 0.045, 0.06);
       }
       g.traverse((m) => { if (m.isMesh) m.castShadow = m.receiveShadow = true; });
       const lean = new THREE.Group(), swing = (pair, ang, bend, out) => { pair[0].rotation.set(-ang, 0, out || 0); pair[1].rotation.x = -bend; };
@@ -824,8 +847,30 @@ function make(canvas) {
       flat(len, tall, wallSkin, mid, tall / 2 - 4, side * wide, 0, side > 0 ? Math.PI : 0);
       flat(len - 10, 1.4, new THREE.MeshBasicMaterial({ color: new THREE.Color(0xbfdcff).multiplyScalar(2.2) }), mid, tall - 5, side * (half + 3), Math.PI / 2);
     }
+    for (let i = 0; i < n; i++) {      // a lane of pipelines (kind 10 and up): the main its lines are fed from, where a machine has its rack
+      const o = i * 6, w = b[o + 2], side = b[o + 4] || -1, back = side < 0 ? b[o + 1] : b[o + 1] + b[o + 3], kind = b[o + 5];
+      if (kind < 10) continue;
+      const steel = new THREE.MeshStandardMaterial({ color: 0x5b6373, roughness: 0.32, metalness: 0.88 }), red = new THREE.MeshStandardMaterial({ color: 0xc8321f, roughness: 0.45, metalness: 0.4 });
+      const zz = back + side * 0.95, along = (geo, x, yy, zp) => { const m = new THREE.Mesh(geo, steel); m.rotation.z = Math.PI / 2; m.position.set(x, yy, zp); m.castShadow = true; hall.add(m); return m; };
+      along(new THREE.CylinderGeometry(0.46, 0.46, w, 28), b[o] + w / 2, 2.35, zz);
+      along(new THREE.CylinderGeometry(0.2, 0.2, w, 18), b[o] + w / 2, 3.5, zz + side * 0.25);
+      for (let fx = 0.5; fx < w; fx += 2.4) {
+        along(new THREE.CylinderGeometry(0.56, 0.56, 0.16, 28), b[o] + fx, 2.35, zz);
+        const leg = new THREE.Mesh(new THREE.BoxGeometry(0.16, 2.35, 0.16), steel); leg.position.set(b[o] + fx, 1.17, zz); hall.add(leg);
+        const drop = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 1.4, 14), steel); drop.position.set(b[o] + fx + 1.2, 1.5, zz - side * 0.35); hall.add(drop);
+      }
+      for (const ex of [0.35, w - 0.35]) {
+        const wheel = new THREE.Mesh(new THREE.TorusGeometry(0.4, 0.06, 10, 28), red); wheel.position.set(b[o] + ex, 3.05, zz); wheel.rotation.x = Math.PI / 2; hall.add(wheel);
+      }
+      const k2 = kind - 10, tone = k2 === 3 ? 0xff4d5e : k2 === 2 ? 0xffb23d : 0xffa63d;
+      lamp(w, 0.08, 0.14, tone, 1.8, b[o] + w / 2, 0.08, back + side * 0.2);
+      const edge = side < 0 ? b[o + 1] + b[o + 3] : b[o + 1];      // the edge on the aisle, striped as a works floor is
+      for (let fx = 0.25; fx < w - 0.3; fx += 0.9) lamp(0.45, 0.02, 0.12, 0xffb23d, 1.1, b[o] + fx + 0.22, 0.005, edge - side * 0.08);
+    }
     for (let i = 0; i < n; i++) {      // its rack, behind each bay
-      const o = i * 6, w = b[o + 2], side = b[o + 4] || -1, back = side < 0 ? b[o + 1] : b[o + 1] + b[o + 3], kind = b[o + 5], face = rackSkins[i % 4].clone();
+      const o = i * 6, w = b[o + 2], side = b[o + 4] || -1, back = side < 0 ? b[o + 1] : b[o + 1] + b[o + 3], kind = b[o + 5];
+      if (kind >= 10) continue;
+      const face = rackSkins[i % 4].clone();
       face.map = face.map.clone(); face.emissiveMap = face.emissiveMap.clone();
       [face.map, face.emissiveMap].forEach((t) => { t.wrapS = THREE.RepeatWrapping; t.repeat.set(Math.max(1, Math.round(w / 7)), 1); t.needsUpdate = true; });
       face.emissiveIntensity = kind === 3 ? 0.05 : 1.5; face.userData.live = kind !== 3; face.userData.beat = 0.5 + (i % 5) * 0.21;
@@ -854,7 +899,8 @@ function make(canvas) {
   function townHall(T, y) {
     if (hall) { scene.remove(hall); hall.traverse((o) => { if (o.geometry) o.geometry.dispose(); }); }
     hall = new THREE.Group(); hallSpan = -2; townSeen = T; fans.length = 0; scene.add(hall);
-    const hw = T.w / 2 + T.road + 36, north = -T.d / 2 - T.road - 36, south = T.gate + 76, cz = (north + south) / 2, hz = (south - north) / 2, tall = 66, dice2 = rnd(42);
+    // `north` and `half` reach past the streets when the city has land beyond them (the pipeline district across its bridge)
+    const hw = Math.max(T.w / 2, T.half || 0) + T.road + 36, north = Math.min(-T.d / 2, T.north == null ? 0 : T.north) - T.road - 36, south = T.gate + 76, cz = (north + south) / 2, hz = (south - north) / 2, tall = 66, dice2 = rnd(42);
     const flat = (w, h, mat, x, yy, z, rx, ry) => { const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat); m.position.set(x, yy, z); m.rotation.set(rx || 0, ry || 0, 0); hall.add(m); return m; };
     const lamp = (w, h, d, hex, power, x, yy, z) => { const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshBasicMaterial({ color: new THREE.Color(hex).multiplyScalar(power) })); m.position.set(x, yy, z); hall.add(m); return m; };
     const shade = flat(hw * 2, hz * 2, new THREE.ShadowMaterial({ opacity: 0.38 }), 0, 0.012, cz, -Math.PI / 2); shade.receiveShadow = true; shade.renderOrder = -4;

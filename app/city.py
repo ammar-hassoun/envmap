@@ -103,8 +103,17 @@ def collect(user: dict | None) -> dict:
         for cid, c in mine:
             buildings.append(building(pid, p, cid, c, read.get(cid), cid in prod))
     known = [b for b in buildings if b["pods"] is not None]
+    # Across the bridge: every CI connection this person may read on the
+    # Pipelines page, a building each (app/pipescene.py).
+    pipes = []
+    if rbac.may_area(user, "pipelines"):
+        from . import pipescene
+        names = {p_id: p.get("name", p_id) for p_id, p in store.projects().items()}
+        pipes = [pipescene.building(c, names.get(c.get("pid") or "", ""))
+                 for c in sorted(store.all_ci(), key=lambda c: (c.get("name") or "", c.get("id") or ""))
+                 if rbac.may_project(user, c.get("pid") or "", "pipelines")]
     return {
-        "districts": districts, "buildings": buildings,
+        "districts": districts, "buildings": buildings, "pipelines": pipes,
         "totals": {
             "clusters": len(buildings),
             "reading": sum(1 for b in buildings if b["state"] == "reading"),

@@ -329,8 +329,9 @@ def main() -> int:
 
     ci._get = wf_get
     ci._STAGE_CACHE.clear()
+    # a Jenkins connection always has its address: the build's is put on it (SEC-38)
     got = ci.stages({"id": "c-j", "type": "jenkins", "username": "u",
-                     "token": "t"}, job["ref"])
+                     "token": "t", "base_url": "https://j.example.com"}, job["ref"])
     check("Jenkins stages are read from the stage view",
           [s["name"] for s in got["stages"]] == ["Checkout", "Deploy"])
     check("the failed Jenkins stage lists its steps",
@@ -345,7 +346,8 @@ def main() -> int:
     ci._get = no_wfapi
     ci._STAGE_CACHE.clear()
     got = ci.stages({"id": "c-j2", "type": "jenkins", "username": "u",
-                     "token": "t"}, "https://j.example.com/job/legacy/3/")
+                     "token": "t", "base_url": "https://j.example.com"},
+                    "https://j.example.com/job/legacy/3/")
     check("a freestyle job says it has no stages rather than reporting none",
           "freestyle" in got["note"])
 

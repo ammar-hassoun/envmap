@@ -33,6 +33,7 @@
       <input type="hidden" name="sess_target" value="{{ sess_target }}">
       <input type="hidden" name="sess_from" value="{{ sess_from }}">
       <input type="hidden" name="sess_to" value="{{ sess_to }}">
+      <input type="hidden" name="sess_kind" value="{{ sess_kind }}">
       <button type="submit" class="abtn danger">clear</button>
     </form>{% endif %}
   </div>
@@ -70,10 +71,17 @@
         <option value="{{ t.id }}" {% if sess_target == t.id %}selected{% endif %}>{{ t.label }}</option>
         {% endfor %}
       </select>
+      {#- WHO DROVE IT: a person at a keyboard, or an AI agent through
+          pam_exec (app/pam_agents.py). -#}
+      <select name="sess_kind" data-submit title="filter by who drove the session">
+        <option value="">people and agents</option>
+        <option value="person" {% if sess_kind == 'person' %}selected{% endif %}>people only</option>
+        <option value="agent" {% if sess_kind == 'agent' %}selected{% endif %}>AI agents only</option>
+      </select>
       <input type="date" name="sess_from" value="{{ sess_from }}" title="from date" data-submit>
       <input type="date" name="sess_to" value="{{ sess_to }}" title="to date" data-submit>
       <button class="btn btn-ghost tbtn" type="submit">Apply</button>
-      {% if sess_who or sess_target or sess_from or sess_to %}
+      {% if sess_who or sess_target or sess_from or sess_to or sess_kind %}
       <a class="btn btn-ghost tbtn"
          href="/pam?sec=sessions{{ '&proj=' ~ proj if proj }}{{ '&reg=' ~ reg if reg }}"
          title="clear the user, target and date filters">Reset</a>{% endif %}
@@ -102,7 +110,9 @@
                title="This session is still open. Its replay is ready, and it can be deleted, once it ends.">recording now</div>
           {% elif s.status == 'interrupted' %}<div class="sec-note" style="margin:2px 0 0;color:var(--warn-ink);"
                title="The portal stopped while this session was open. The recording holds everything up to that moment.">interrupted</div>
-          {% elif s.source == 'ansible' %}<div class="sec-note" style="margin:2px 0 0;">via Ansible</div>{% endif %}</td>
+          {% elif s.source == 'ansible' %}<div class="sec-note" style="margin:2px 0 0;">via Ansible</div>{% endif %}
+          {% if s.agent_id %}<div class="sec-note" style="margin:2px 0 0;"
+               title="run by an AI agent through pam_exec; the user above is its owner"><span class="badge">agent</span> {{ s.agent_name }}</div>{% endif %}</td>
         <td><span class="badge">{{ s.proto_label }}</span></td>
         <td style="overflow:hidden;text-overflow:ellipsis;max-width:150px;"
             title="{{ s.target_name or s.address }}">{{ s.target_name or s.address or '—' }}</td>

@@ -121,7 +121,10 @@
         <select name="auth_kind" id="authkind" style="max-width:320px;">
           <option value="password" {% if t and t.auth_kind == 'password' %}selected{% endif %}>password</option>
           <option value="key" {% if t and t.auth_kind == 'key' %}selected{% endif %}>SSH private key</option>
-          <option value="cert" {% if t and t.auth_kind == 'cert' %}selected{% endif %}>EnvMap certificate — nothing stored (SSH)</option>
+          {#- Aiming the certificate authority is the Settings permission's (SEC-40):
+              offered to others only on a target that already uses it. -#}
+          <option value="cert" {% if t and t.auth_kind == 'cert' %}selected{% endif %}
+                  {% if not may_point_cert and not (stored and stored.auth_kind == 'cert') %}disabled title="{{ cert_point_refusal }}"{% endif %}>EnvMap certificate — nothing stored (SSH)</option>
           <option value="none" {% if not t or t.auth_kind in ('','none') %}selected{% endif %}>none — the portal brokers no secret</option>
         </select>
         {% if cred_err %}<span class="note tgt-err" role="alert">⚠ {{ cred_err }}.</span>{% endif %}
@@ -153,7 +156,10 @@
           authority exists yet</b>: an administrator creates it in
           <a href="/settings/pam#ssh-ca">Settings → Privileged Access</a>{% else %};
           the key to put there is in
-          <a href="/settings/pam#ssh-ca">Settings → Privileged Access</a>{% endif %}.</span>
+          <a href="/settings/pam#ssh-ca">Settings → Privileged Access</a>{% endif %}.
+          {%- if not may_point_cert %} Only someone with the Settings permission may
+          change this target's address, port or username while it uses the
+          certificate.{% endif %}</span>
         <div id="key-pick" style="display:none;margin-top:6px;align-items:center;gap:8px;">
           <input type="file" id="keyFile" hidden>
           <button type="button" class="abtn" id="keyBrowse">choose a key file…</button>

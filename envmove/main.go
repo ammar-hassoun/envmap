@@ -318,6 +318,12 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "qga": // answer the QEMU guest agent's port for an arrived system that has no agent (qgastand.go): envmove qga LOG ENGINEPID
+		err = runQGA(os.Args[2:])
+	case "pcihp": // answer QEMU's PCI hot-plug for a system that arrived without ACPI (pcihp.go): envmove pcihp BASE SEL=PATH...
+		err = runPCIHP(os.Args[2:])
+	case "comeback-watch": // bring the devices back if the move's program ends before the freeze (comeback.go): envmove comeback-watch PID START
+		err = runComeBackWatch(os.Args[2:])
 	case "memmap":
 		var m []region
 		if m, err = readMemmap(); err == nil {
@@ -367,7 +373,7 @@ func main() {
 			err = errors.New("usage: envmove mkrx OUT")
 			break
 		}
-		err = mkrx(os.Args[2])
+		_, err = mkrx(os.Args[2])
 	case "ramscan": // how the kernel shows its memory, and how fast it can be read
 		syms, _, e := allSymbols()
 		if e != nil {
@@ -406,7 +412,7 @@ func main() {
 		fs := flag.NewFlagSet("send", flag.ExitOnError)
 		to := fs.String("to", "", "the receiver, HOST:PORT")
 		keep := fs.String("keep", "auto", "PCI addresses of the disk controllers that stay attached (comma-separated), none, or auto: the controllers mounted filesystems and swap rest on")
-		fix := fs.String("fix", "auto", "corrections to make in transit: auto (decide from what the receiver says), none, or a comma-separated list of bootdata, noacpiirq, efioff, acpioff, acpiports")
+		fix := fs.String("fix", "auto", "corrections to make in transit: auto (decide from what the receiver says), none, or a comma-separated list of bootdata, noacpiirq, efioff, acpioff, acpiports, pcigsi")
 		clock := fs.String("clock", "", "switch to this clock source before leaving (for example acpi_pm)")
 		repoint := fs.Bool("repoint", false, "the receiver's disk controller is another type: hold the device-mapper mappings and re-point them on arrival")
 		copyd := fs.Bool("copy", false, "copy every disk to the receiver's blank disks while running, the rest while frozen (no shared storage)")
@@ -446,7 +452,7 @@ func main() {
 			return strings.Split(s, ",")
 		}
 		if *boot != "" {
-			if err = startReceiver(*boot, *bootToken, *bootInitrd, *bootCmdline, *to); err != nil {
+			if err = startReceiver(*boot, *bootToken, *bootInitrd, *bootCmdline, *to, *repoint); err != nil {
 				break
 			}
 		}
@@ -468,6 +474,12 @@ func main() {
 		err = send(*to, kept, split(*fix), *clock, *repoint, *copyd, *ahead)
 		if err == nil {
 			afterArrival()
+		} else if err != errSaid && err != errDied && !froze && !strings.Contains(err.Error(), "nothing was frozen") {
+			// a stop before the freeze says so: that is what puts its reason
+			// on the page (vmmove.stopped_first). FI4, 11 December 2026: "sda
+			// is already being traced by something else" read there as "the
+			// move did not happen" (F135)
+			err = fmt.Errorf("%v; nothing was frozen", err)
 		}
 	case "recv":
 		fs := flag.NewFlagSet("recv", flag.ExitOnError)
@@ -478,6 +490,38 @@ func main() {
 		hold := fs.Bool("hold", false, "load the image but do not restore it (for testing the sender's undo)")
 		fs.Parse(os.Args[2:])
 		err = recv(*listen, *addr, *gw, *force, *hold)
+	case "fixes": // the corrections this kernel would get, made nowhere: envmove fixes [-bus HZ] [-kvm] [-banks N] [-hotplug] [-platform NAME]
+		fs := flag.NewFlagSet("fixes", flag.ExitOnError)
+		platform := fs.String("platform", "", "the receiver's platform (vmware, kvm, ...)")
+		bus := fs.Uint64("bus", 0, "the receiver's local APIC timer clock in Hz")
+		kvm := fs.Bool("kvm", false, "the receiver runs on KVM")
+		banks := fs.Int("banks", 0, "the receiver's machine-check banks")
+		hotplug := fs.Bool("hotplug", false, "the receiver's kernel drives PCIe hot-plug itself")
+		fs.Parse(os.Args[2:])
+		targetKVM = *kvm
+		edits := 0
+		put := func(fix string, pa uint64, b []byte) {
+			fmt.Printf("  %s: %d bytes at physical %#x: %x\n", fix, len(b), pa, b)
+			edits++
+		}
+		fmt.Println(capsFix(put))
+		n, e := apicRateFix(put, *bus)
+		if e != nil {
+			err = e
+			break
+		}
+		fmt.Println(n)
+		if n, e := mceBanksFix(put, *banks); e != nil {
+			fmt.Println("refused before freezing:", e)
+		} else {
+			fmt.Println(n)
+		}
+		fmt.Println(pciehpFix(put, *hotplug))
+		fmt.Println(displayPMFix(put, *platform))
+		if err := displayRefusal(*platform); err != nil {
+			fmt.Println("refused before freezing:", err)
+		}
+		fmt.Printf("this machine's own timer clock: %d Hz, %d machine-check banks; %d edits planned, none made\n", apicBusHz(), mceBanks(), edits)
 	case "fits":
 		fs := flag.NewFlagSet("fits", flag.ExitOnError)
 		from := fs.String("from", "", "the sender's memory map, as printed by memmap")

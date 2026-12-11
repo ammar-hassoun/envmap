@@ -526,3 +526,39 @@ func TestStatusLineIsWhatEnvMapReads(t *testing.T) {
 		t.Fatalf("got %+v", s)
 	}
 }
+
+// RULE: the step after the copy (a Windows left what it needs to find its
+// network, wincarry.go) runs once every disk is confirmed, before the taker
+// says done, so EnvMap never stops a helper that is still writing; and
+// never after a copy that was refused.
+func TestSettleRunsAfterTheCopyAndBeforeDone(t *testing.T) {
+	a := pattern(2*mib, 11, 0, 4096)
+	dst := []*memDisk{newDisk(filled(len(a), 0x11))}
+	r := newRig(t, []*memDisk{newDisk(append([]byte(nil), a...))}, dst, "the-move's-own-token")
+	var state string
+	var held []byte
+	r.tk.settle = func() string {
+		state, held = r.tst.get().State, dst[0].snapshot()
+		return "Windows: carried"
+	}
+	if err := r.both(); err != nil {
+		t.Fatal(err)
+	}
+	if state != "settling" {
+		t.Fatalf("the taker said %q while settling: EnvMap may stop a helper that says done", state)
+	}
+	same(t, "the disk when the step after the copy runs", held, a)
+	if s := r.tst.get(); s.State != "done" || s.Note != "Windows: carried" {
+		t.Fatalf("after it: %q %q", s.State, s.Note)
+	}
+	ran := false
+	small := []*memDisk{newDisk(make([]byte, len(a)-512))}
+	r = newRig(t, []*memDisk{newDisk(append([]byte(nil), a...))}, small, "the-move's-own-token")
+	r.tk.settle = func() string { ran = true; return "" }
+	if err := r.gv.run(); err == nil {
+		t.Fatal("a disk too small was taken")
+	}
+	if ran {
+		t.Fatal("the step after the copy ran for a copy that was refused")
+	}
+}

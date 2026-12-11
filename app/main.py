@@ -39,23 +39,28 @@ from starlette.middleware.sessions import SessionMiddleware
 from . import memtrim, throttle
 memtrim.limit_arenas()
 from . import scene
-from . import cpumask, esxshell, moveside
+from . import balloonoff, cpumask, esxshell, moveside
 from . import city
 from . import virtops
 from . import pam_access
+from . import boundary_import
+from . import pam_agents
 from . import oidc
 from . import sshca
 from . import vmmove
 from . import bmcops
+from . import hygiene
 from . import chain
 from . import listfilter
 from . import urlguard
 from .virt import VirtError
 from .bmc import BmcError
+from . import pipescene
 from . import doctor
 from . import doctor_ai
 from . import doctor_cli
 from . import claude_code
+from . import eolradar
 
 from . import (ansible, answers, assets, assistant, auth, bmc, cbase, certs,
                csvsafe, csp, grafana, grafview, origin,
@@ -341,11 +346,14 @@ async def _mcp_door(request: Request, call_next):
     from a browser — but a bearer token is the contract, and its absence is a
     401 with the challenge rather than a 303 to /login.
     """
+    head = request.headers.get("authorization") or ""
+    if head[:7].lower() == "bearer " and \
+            head[7:].strip().startswith(pam_agents.TOKEN_PREFIX):
+        return await _agent_door(request, call_next, head[7:])
     if not mcp.enabled():
         # Not 403: an installation that has not turned this on has no MCP
         # endpoint at all, and saying "forbidden" would advertise one.
         return _mcp_json({"error": "this portal does not serve MCP"}, 404)
-    head = request.headers.get("authorization") or ""
     user = None
     tok = {}
     if head[:7].lower() == "bearer ":
@@ -372,6 +380,38 @@ async def _mcp_door(request: Request, call_next):
     request.state.mcp_token = tok
     if tok:
         mcp.touch(tok["id"], _client_ip(request))
+    return await call_next(request)
+
+
+async def _agent_door(request: Request, call_next, presented: str):
+    """An AI agent's token (app/pam_agents.py) at the MCP endpoint.
+
+    ITS OWN SWITCH, NOT THE MCP SERVER'S. Agents are a Privileged Access
+    feature, governed from Settings -> Privileged Access, which is the one
+    settings page a PAM-only installation keeps -- so they work there, where
+    the MCP area and its switch do not exist. Nor does the owner need the MCP
+    area: the agent's reach is its own target list inside the owner's
+    `pam_connect`, read again here and on every tool call."""
+    ip = _client_ip(request)
+    if not pam_agents.allowed():
+        return _mcp_json({"error": "this portal does not serve MCP"}, 404)
+    got = pam_agents.resolve(presented)
+    if not got:
+        auth.audit(None, "pam_agent_denied", "token",
+                   "unknown, switched-off or expired agent token", ip)
+        return _mcp_json(
+            {"error": "that agent token is not valid — the agent may have "
+                      "been switched off, deleted or have expired"}, 401,
+            **{"WWW-Authenticate": "Bearer realm=\"mcp\""})
+    owner, a = got["user"], got["agent"]
+    if not rbac.may_area(owner, "pam_connect"):
+        auth.audit(owner, "pam_agent_denied", a["name"],
+                   "the owner no longer holds Privileged Access: connect", ip)
+        return _mcp_json({"error": "the agent's owner no longer holds "
+                                   "Privileged Access: connect"}, 403)
+    request.state.user = owner
+    request.state.mcp_token = {"agent": a, "id": a["id"], "name": a["name"]}
+    pam_agents.touch(a["id"], ip)
     return await call_next(request)
 
 
@@ -1597,6 +1637,11 @@ def _clusters_render(request: Request, project: str = "", cluster: str = "",
         scan_view = {"audit": clusterview.part(sel, "audit",
                                                refresh=bool(refresh))}
 
+    # the upgrade and end-of-life radar: read-only, cached per cluster
+    eol_view = None
+    if sel and tab == "upgrades":
+        eol_view = eolradar.radar(sel, refresh=bool(refresh))
+
     cards = []
     # flat every-cluster list + estate tallies, for the hub's All / Attention tabs
     clist, ctot = [], {"clusters": 0, "nodes": 0, "ready": 0, "bad": 0,
@@ -1780,6 +1825,7 @@ def _clusters_render(request: Request, project: str = "", cluster: str = "",
             sev=sev if sev in audit.SEVERITIES else "",
             wrows=wrows, wtabs=wtabs,
             access_view=access_view, created=created, scan=scan_view,
+            eol=eol_view, eol_reads=eolradar.READS,
             severities_scan=audit.SEVERITIES,
             topo=topo, svg=svg, diagram_env=diagram_env,
             presets=access.PRESETS, verbs=access.VERBS,
@@ -2559,7 +2605,8 @@ def cluster_city_page(request: Request, at: str = "", look: str = ""):
             new_look=fresh, proto_stamp=_proto_stamp() if fresh else 0,
             # the building to stand in front of, when coming back out of one;
             # an id's own shape or nothing, because it is only ever compared
-            city_at=at if re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", at or "") else "")), look)
+            # (a pipeline building's is `ci:<connection>`)
+            city_at=at if re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", at or "") else "")), look)
 
 
 @app.get("/clusters/city/prototype")
@@ -2601,18 +2648,29 @@ def cluster_scene_logs(request: Request, project: str = "", cluster: str = "",
                          "text": "\n".join((got.get("text") or "").splitlines()[-80:])})
 
 
+def _doctor_scene(request: Request, project: str, cid: str) -> tuple[dict | None, str]:
+    """Where a doctor is called to: a cluster, or a pipeline hall (`ci:<id>`),
+    each behind the gates of its own page."""
+    if cid.startswith("ci:"):
+        sel, why = _ci_read(request, cid[3:])
+        return ({"name": sel.get("name") or cid, "id": cid, "pipelines": True} if sel else None), why
+    return _cluster_read(request, project, cid)
+
+
 @app.get("/clusters/3d/doctor.json")
+@app.get("/pipelines/3d/doctor.json")      # the same, from a pipeline hall: its path is the Pipelines area's
 def cluster_scene_doctor(request: Request, project: str = "", cluster: str = "",
                          since: int = 0):
     """The calls for help open on this cluster, and what whoever answered has
     said since `since`. Read by the 3D view while somebody is walking in it."""
-    sel, why = _cluster_read(request, project, cluster)
+    sel, why = _doctor_scene(request, project, cluster)
     if why:
         return JSONResponse({"error": why, "calls": [], "notes": [], "last": since}, 200)
     return JSONResponse(doctor.feed(cluster, since))
 
 
 @app.post("/clusters/3d/doctor.json")
+@app.post("/pipelines/3d/doctor.json")
 async def cluster_scene_call(request: Request):
     """Call for help from inside the 3D view, or say something to the doctor.
 
@@ -2625,9 +2683,10 @@ async def cluster_scene_call(request: Request):
     client connected over MCP (`doctor_calls`)."""
     f = await request.form()
     project, cid = str(f.get("project", "")), str(f.get("cluster", ""))
-    sel, why = _cluster_read(request, project, cid)
+    sel, why = _doctor_scene(request, project, cid)
     if why:
         return JSONResponse({"ok": False, "message": why}, 403)
+    hall = bool(sel.get("pipelines"))
     me = getattr(request.state, "user", None) or {}
     # Three ways a doctor can come, tried in this order: the person's own API
     # key, Claude Code started by this portal where the installation offers it
@@ -2637,9 +2696,11 @@ async def cluster_scene_call(request: Request):
     # Asked for on 22 November 2026: "the doctor must use the Claude CLI, not
     # the Claude API". Elsewhere an API key is still how Claude comes.
     cli, no_cli = doctor_cli.available(me)
-    portal, no_portal = ((False, "") if cli or doctor_cli.offered()
+    # The doctor the portal runs on a person's API key knows clusters only: in a
+    # pipeline hall the doctor is Claude Code, or a client waiting over MCP.
+    portal, no_portal = ((False, "") if cli or doctor_cli.offered() or hall
                          else doctor_ai.available(me))
-    hands = {"mcp": mcp.enabled(), "manage": kmanage.writable(sel),
+    hands = {"mcp": mcp.enabled(), "manage": False if hall else kmanage.writable(sel),
              "doctor": "portal" if portal or cli else "mcp",
              "how": "" if cli else no_cli or no_portal,
              "hands": (doctor_ai.hands(me, {**sel, "id": cid}) if portal
@@ -2669,8 +2730,8 @@ async def cluster_scene_call(request: Request):
             hands["arrival"] = doctor_cli.start(me, cid, sel)
         return JSONResponse({"ok": True, "note": said, **hands})
     row = doctor.call(cid, me.get("email", ""), str(f.get("pod", "")), str(f.get("problem", "")))
-    auth.audit(me, "doctor_called", sel.get("name", cid), row["pod"] or "the whole cluster",
-               _client_ip(request))
+    auth.audit(me, "doctor_called", sel.get("name", cid),
+               row["pod"] or ("every pipeline" if hall else "the whole cluster"), _client_ip(request))
     if portal:
         hands["arrival"] = doctor_ai.start(me, project, cid, sel, row["pod"])
     elif cli:
@@ -3459,10 +3520,63 @@ def repos_page(request: Request, msg: str = "", err: str = "", show: str = ""):
         regions = dict(sorted(regions.items(),
                               key=lambda kv: order.get(kv[1]["state"], 3)))
         view[pid] = {**p, "region_view": regions}
+    # The hygiene figures come from the scan cache only: this page renders on
+    # every visit and must not walk a checkout to draw one tile.
+    hyg = hygiene.count(getattr(request.state, "user", None))
     return templates.TemplateResponse(
         request, "repos.html",
-        ctx(request, projects=view, stat=tot, msg=msg, err=err,
+        ctx(request, projects=view, stat=tot, msg=msg, err=err, hyg=hyg,
             show=show if show in ("connected", "attention", "disconnected") else "all"))
+
+
+# ── repository hygiene ─────────────────────────────────────────
+# Plaintext secrets and unpinned GitHub Actions in the working copies above.
+# Under /repos so the `config` area gates it by prefix, like the board it
+# hangs off. Read-only: the one change it can lead to, Seal, is the values
+# window's own seal under /p/, and the push is the window's own commit.
+@app.get("/repos/hygiene", response_class=HTMLResponse)
+def repo_hygiene_page(request: Request, kind: str = "all", refresh: str = "",
+                      msg: str = "", err: str = ""):
+    me = getattr(request.state, "user", None)
+    got = hygiene.report(me, refresh=bool(refresh))
+    kind = kind if kind in ("all", "secrets", "actions") else "all"
+    for r in got["repos"]:
+        r["shown"] = [f for f in r["findings"]
+                      if kind == "all"
+                      or (kind == "secrets" and f["rule"] in hygiene.SECRET_RULES)
+                      or (kind == "actions" and f["rule"] == "action-unpinned")]
+    return templates.TemplateResponse(
+        request, "repo_hygiene.html",
+        ctx(request, hyg=got, kind=kind, rules=hygiene.RULES,
+            limits={"files": hygiene.MAX_FILES,
+                    "mb": hygiene.MAX_BYTES // (1024 * 1024),
+                    "file_kb": hygiene.MAX_FILE_BYTES // 1024,
+                    "findings": hygiene.MAX_FINDINGS},
+            msg=msg, err=err))
+
+
+@app.post("/repos/hygiene/resolve")
+async def repo_hygiene_resolve(request: Request):
+    """Where an unpinned action's tag points today, asked without a token.
+
+    Only an action that a finding the caller may see actually names can be
+    looked up, so this is not a general-purpose git client for the internet.
+    """
+    f = await request.form()
+    action, ref = str(f.get("action", "")).strip(), str(f.get("ref", "")).strip()
+    me = getattr(request.state, "user", None)
+    seen = {(x.get("action"), x.get("ref")) for r in hygiene.report(me)["repos"]
+            for x in r["findings"] if x["rule"] == "action-unpinned"}
+    if (action, ref) not in seen:
+        return RedirectResponse("/repos/hygiene?kind=actions&err="
+                                + urllib.parse.quote("no such finding"), 303)
+    got = await run_in_threadpool(hygiene.resolve, action, ref)
+    q = {"kind": "actions"}
+    if got.get("error"):
+        q["err"] = f"{action}@{ref}: {got['error']}"
+    else:
+        q["msg"] = f"{action}@{ref} points at {got['sha'][:12]} today"
+    return RedirectResponse("/repos/hygiene?" + urllib.parse.urlencode(q), 303)
 
 
 def _source_tabs(sources, active: str, href, counts=None, asked=None,
@@ -3594,7 +3708,7 @@ def _facet_label(options: list, value: str) -> str:
 def _expiry_view(request: Request, tab: str, horizon: int, q: str,
                  renewal: str, band: str, month: str, refresh: str,
                  project: str = "", cluster: str = "", region: str = "",
-                 aside: str = ""):
+                 aside: str = "", issuer: str = "", watch: str = ""):
     """The radar's data, or (None, None) when this person may not see it."""
     me = _may(request, "expiry")
     if not me:
@@ -3605,13 +3719,14 @@ def _expiry_view(request: Request, tab: str, horizon: int, q: str,
     got = expiry.collect(me, kinds=kinds, horizon=horizon, q=q,
                          renewal=renewal, band_only=band, month=month,
                          project=project, cluster=cluster, region=region,
-                         refresh=bool(refresh), aside=bool(aside))
+                         refresh=bool(refresh), aside=bool(aside),
+                         issuer=issuer, watch=bool(watch))
     return me, got
 
 
 def _expiry_href(tab: str, horizon: int, q: str, renewal: str,
                  project: str = "", cluster: str = "", region: str = "",
-                 aside: str = ""):
+                 aside: str = "", issuer: str = "", watch: str = ""):
     """A link to this page with one thing changed.
 
     `band` and `month` are absent unless asked for: they are two ways of saying
@@ -3633,7 +3748,11 @@ def _expiry_href(tab: str, horizon: int, q: str, renewal: str,
                  # Carried like every other narrowing, so the "Not counted"
                  # tile links to exactly the rows it counted -- and so a tab
                  # or a search keeps its place when you look at them.
-                 "aside": over.get("aside", aside)}
+                 "aside": over.get("aside", aside),
+                 # WHO SIGNED IT is a WHERE-like axis: it is carried, so
+                 # narrowing to one issuer and then a month stays on it.
+                 "issuer": over.get("issuer", issuer),
+                 "watch": over.get("watch", watch)}
         if parts["tab"] == "all":
             parts.pop("tab")
         out = urllib.parse.urlencode({k: v for k, v in parts.items() if v})
@@ -3745,16 +3864,17 @@ async def expiry_page(request: Request, tab: str = "all", horizon: int = 0,
                       q: str = "", renewal: str = "", band: str = "",
                       month: str = "", refresh: str = "", project: str = "",
                       cluster: str = "", region: str = "", aside: str = "",
+                      issuer: str = "", watch: str = "",
                       msg: str = "", err: str = ""):
     """Everything that runs out, soonest first, with how it renews."""
     me, got = await run_in_threadpool(
         _expiry_view, request, tab, horizon, q, renewal, band, month, refresh,
-        project, cluster, region, aside)
+        project, cluster, region, aside, issuer, watch)
     if me is None:
         return templates.TemplateResponse(request, "denied.html", ctx(request),
                                           status_code=403)
     href = _expiry_href(tab, horizon, q, renewal, project, cluster, region,
-                        aside)
+                        aside, issuer, watch)
     tabs = _source_tabs(expiry.SOURCES, tab, lambda k: href(tab=k),
                         counts=got["counts"], asked=got["asked"])
     tabs[0]["count"] = len(got["all_rows"])
@@ -3782,6 +3902,10 @@ async def expiry_page(request: Request, tab: str = "all", horizon: int = 0,
          "off": href(band=band, month=month, cluster="")} if cluster else None,
         {"label": region, "off": href(band=band, month=month, region="")}
         if region else None,
+        {"label": f"issued by {issuer}",
+         "off": href(band=band, month=month, issuer="")} if issuer else None,
+        {"label": "from a CA that is leaving or distrusted",
+         "off": href(band=band, month=month, watch="")} if watch else None,
     ) if c]
     return templates.TemplateResponse(
         request, "expiry.html",
@@ -3810,10 +3934,13 @@ async def expiry_page(request: Request, tab: str = "all", horizon: int = 0,
             # value. The trio is renamed together so the template reads as one
             # thing rather than one renamed field beside two that were not.
             facets=got["facets"], f_project=project, f_cluster=cluster,
-            f_region=region,
+            f_region=region, f_issuer=issuer, f_watch=bool(watch),
+            watched=got.get("watched", 0),
             scoped=len(got["scope"]),
             word=expiry.days_word,
-            refresh_url=here + ("&" if "?" in here else "?") + "refresh=1"))
+            refresh_url=here + ("&" if "?" in here else "?") + "refresh=1",
+            # deadlines that are not certificates: from the radar's cache only
+            eol_sum=eolradar.summary(me)))
 
 
 # ── setup wizard RETIRED ────────────────────────────────────────
@@ -5557,6 +5684,40 @@ def _why_no_target_change(user, tid: str = "") -> str:
             else _target_change_refusal(user, add=True))
 
 
+CERT_POINT_REFUSAL = ("a target signed in with the EnvMap certificate can log in as its username on "
+                      "every host that trusts the certificate authority, so creating one, or changing "
+                      "where one points or the account it signs in as, is for someone who manages "
+                      "that authority (the Settings permission)")
+
+
+def _cert_aim(row: dict | None) -> tuple:
+    """Where a certificate target's sessions land, and as whom: the
+    destination plus the login name, which is the certificate's principal."""
+    return (pam.destination(row), ((row or {}).get("username") or "").strip())
+
+
+def _why_no_cert_point(user, before: dict | None, f) -> str:
+    """"" unless this save would aim the SSH certificate authority somewhere new.
+
+    THE AUTHORITY IS A KEY TO EVERY HOST THAT TRUSTS IT, AS ANY ACCOUNT. A
+    certificate is signed for whatever username its target holds, and a host
+    set up with `TrustedUserCAKeys` takes it for that account. So the
+    `pam_targets` grant on ONE target, which may be confined to staging, was
+    enough to point that target at a production host as root and connect: no
+    secret to type, since a certificate target stores none (SEC-40, 6 December
+    2026). Aiming it -- a new certificate target, a target switched to the
+    certificate, or a certificate target's address, port, protocol or username
+    changed -- belongs to whoever manages the authority itself, the Settings
+    permission that creates it. Its other fields stay with `pam_targets`."""
+    if str(f.get("auth_kind") or "").strip() != "cert" or rbac.may_area(user, "settings"):
+        return ""
+    sub = {k: str(f.get(k) or "") for k in ("address", "port", "protocol", "username")}
+    if (before and before.get("auth_kind") == "cert"
+            and _cert_aim(before) == _cert_aim(sub)):
+        return ""
+    return CERT_POINT_REFUSAL
+
+
 def _pam_session_scoped(request: Request, sid: str, area: str = "pam"):
     """(row, ok): the session, and whether the requester may see it (area='pam')
     or delete it (area='pam_connect'). A recording is scoped to the target it was
@@ -5574,14 +5735,14 @@ def _pam_back(sec: str = "targets", **extra) -> str:
     return f"/pam?sec={sec}" + (f"&{q}" if q else "")
 
 
-PAM_TABS = ("targets", "sessions", "active", "sops", "requests")
+PAM_TABS = ("targets", "sessions", "active", "sops", "requests", "agents")
 
 
 @app.get("/pam", response_class=HTMLResponse)
 def pam_page(request: Request, sec: str = "", msg: str = "", err: str = "",
              proj: str = "", reg: str = "", protocol: str = "", env: str = "",
              sess_who: str = "", sess_target: str = "", sess_from: str = "",
-             sess_to: str = "", focus: str = ""):
+             sess_to: str = "", focus: str = "", sess_kind: str = ""):
     """The access plane: the target catalogue, the recordings, the live sessions."""
     cur = sec if sec in PAM_TABS else "targets"
     projs = store.projects()
@@ -5616,8 +5777,11 @@ def pam_page(request: Request, sec: str = "", msg: str = "", err: str = "",
     sess_to = pam._norm_date(sess_to)
     # Recordings follow the same per-device scope as the catalogue: a person
     # granted App A sees App A's sessions and no others.
+    if sess_kind not in ("agent", "person"):
+        sess_kind = ""
     sessions_l = (pam.sessions(proj, reg, sess_who, target_id=sess_target,
-                               d_from=sess_from, d_to=sess_to, visible=vis)
+                               d_from=sess_from, d_to=sess_to, visible=vis,
+                               kind=sess_kind)
                   if on_sessions else [])
     _gw = pam.gateway_status()
     # ACCESS REQUESTS. Approvers see what waits for them on the targets
@@ -5632,6 +5796,10 @@ def pam_page(request: Request, sec: str = "", msg: str = "", err: str = "",
     req_count = (len([r for r in req_pending if r["who"].lower() != me_email.lower()])
                  if may_approve else
                  len([r for r in req_mine if r["state"] in ("pending", "approved")]))
+    # AN AI AGENT'S QUESTIONS wait for its owner (or a second person) here,
+    # whatever the reader's approve grant, and they count on the tab.
+    agent_pending = pam_agents.pending_for(me)
+    req_count += len(agent_pending)
     return templates.TemplateResponse(
         request, "pam.html",
         ctx(request, sec=cur, msg=msg, err=err, focus_target=focus,
@@ -5651,7 +5819,13 @@ def pam_page(request: Request, sec: str = "", msg: str = "", err: str = "",
             active=pam.active_sessions(visible=vis),
             sess_stats=(pam.sessions_stats(proj, reg, sess_who,
                         target_id=sess_target, d_from=sess_from, d_to=sess_to,
-                        visible=vis) if on_sessions else None),
+                        visible=vis, kind=sess_kind) if on_sessions else None),
+            sess_kind=sess_kind,
+            agent_pending=agent_pending,
+            agent_recent=(pam_agents.recent_for(me) if cur == "requests" else []),
+            agent_windows=pam_agents.window_choices(),
+            ag=(_pam_agents_ctx(request, me) if cur == "agents" else {}),
+            agent_count=pam_agents.count_for(me),
             sess_facets=(pam.session_facets(proj, reg, visible=vis)
                          if on_sessions
                          else {"users": [], "protocols": [], "targets": []}),
@@ -5713,6 +5887,8 @@ def _pam_target_render(request: Request, stored: dict | None,
             clipboard_protocols=pam.CLIPBOARD_PROTOCOLS,
             rdp_security=pam.RDP_SECURITY,
             ca_ready=sshca.ready(), cert_minutes=sshca.VALID_MINUTES,
+            may_point_cert=rbac.may_area(me, "settings"),
+            cert_point_refusal=CERT_POINT_REFUSAL,
             may_pam_full=rbac.may_pam_full(me),
             may_connect=not _may_connect(request)))
 
@@ -5783,6 +5959,10 @@ async def pam_save_target(request: Request):
         return RedirectResponse(f"{where}{sep}err={urllib.parse.quote(why)}",
                                 303)
     before = pam._target_raw(tid) if tid else None
+    if (why := _why_no_cert_point(me, before, f)):
+        auth.audit(me, "pam_target_refused", f.get("name") or tid or "new target",
+                   "certificate target aimed without the Settings permission", _client_ip(request))
+        return _pam_target_render(request, stored, _pam_target_submitted(f, stored), err=why)
     pin = pam.host_pin(tid) if tid else None
     try:
         tid = await run_in_threadpool(
@@ -5800,11 +5980,15 @@ async def pam_save_target(request: Request):
     auth.audit(me, "pam_target_saved", f.get("name") or tid,
                str(f.get("protocol") or ""), ip)
     after = pam._target_raw(tid)
-    if before and pam.destination(before) != pam.destination(after):
+    cert = after.get("auth_kind") == "cert"
+    if before and (pam.destination(before) != pam.destination(after)
+                   or (cert and _cert_aim(before) != _cert_aim(after))):
         # WHERE THE CREDENTIAL GOES CHANGED, which is the event worth finding
-        # in the log later: old and new, never the secret itself.
+        # in the log later: old and new, never the secret itself. For a
+        # certificate the account is part of where: it is the principal signed.
         def at(r: dict) -> str:
-            return f"{r.get('address')}:{r.get('port')} {r.get('protocol')}"
+            who = f"{r.get('username')}@" if cert else ""
+            return f"{who}{r.get('address')}:{r.get('port')} {r.get('protocol')}"
         brokers = after.get("auth_kind") not in ("", "none")
         typed = brokers and bool(f.get("secret_key")
                                  if after.get("auth_kind") == "key"
@@ -5934,6 +6118,123 @@ def pam_targets_json(request: Request):
             "project": t.get("project_name", "")}
            for t in pam.targets(protocol="ssh") if _may_target(me, t["id"])]
     return JSONResponse(out)
+
+
+# ── Coming from Boundary: an importer for its JSON ─────────────
+# Creating targets, so the gate is the one "+ New target" uses
+# (`_why_no_target_change(me)`, unconfined `pam_targets`), asked by the page,
+# the preview AND the import -- a preview of somebody's estate is not for a
+# reader who could never import it. See app/boundary_import.py.
+def _pam_import_render(request: Request, *, err: str = "", pasted: str = "",
+                       preview: dict | None = None, payload: str = "",
+                       fields: dict | None = None):
+    me = getattr(request.state, "user", None)
+    return templates.TemplateResponse(
+        request, "pam_import.html",
+        ctx(request, err=err, pasted=pasted, preview=preview, payload=payload,
+            fields=fields or {}, why_no_add=_why_no_target_change(me),
+            place_options=_place_options(), env_suggest=pam.ENV_SUGGEST,
+            max_mb=boundary_import.MAX_BYTES // (1024 * 1024),
+            max_rows=boundary_import.MAX_ROWS))
+
+
+@app.get("/pam/import", response_class=HTMLResponse)
+def pam_import_page(request: Request):
+    return _pam_import_render(request)
+
+
+async def _pam_import_form(request: Request):
+    """The form, refused before parsing when the body is over the cap -- a
+    Content-Length past it is not read at all."""
+    cap = boundary_import.MAX_BYTES
+    try:
+        size = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        size = 0
+    if size > cap + 64 * 1024:
+        raise boundary_import.Refused(
+            f"that is more than {cap // (1024 * 1024)} MB — import a project at a time")
+    try:
+        return await request.form(max_files=20, max_part_size=cap + 1024)
+    except Exception as e:                      # starlette's MultiPartException
+        raise boundary_import.Refused(f"the upload could not be read ({e})") from None
+
+
+@app.post("/pam/import/preview", response_class=HTMLResponse)
+async def pam_import_preview(request: Request):
+    me = getattr(request.state, "user", None)
+    if (why := _why_no_target_change(me)):
+        return RedirectResponse(_pam_back("targets", err=why), 303)
+    pasted = ""
+    try:
+        f = await _pam_import_form(request)
+        pasted = str(f.get("json") or "")
+        parts, total = [], len(pasted.encode("utf-8", "replace"))
+        for up in f.getlist("file"):
+            if not getattr(up, "filename", ""):
+                continue
+            raw = await up.read(boundary_import.MAX_BYTES + 1 - total)
+            total += len(raw)
+            if total > boundary_import.MAX_BYTES:
+                raise boundary_import.Refused(
+                    f"the files are more than {boundary_import.MAX_BYTES // (1024 * 1024)} "
+                    "MB together — import a project at a time")
+            try:
+                parts.append(raw.decode("utf-8-sig"))
+            except UnicodeDecodeError:
+                raise boundary_import.Refused(
+                    "a chosen file is not text — choose the JSON the CLI wrote") from None
+        text = "\n".join(parts + [pasted])
+        p = await run_in_threadpool(boundary_import.plan, text)
+        payload = await run_in_threadpool(boundary_import.compact, text)
+    except boundary_import.Refused as e:
+        # Re-rendered with the paste kept, never redirected: the fix is in
+        # the box in front of them.
+        return _pam_import_render(request, err=str(e), pasted=pasted[:200_000])
+    return _pam_import_render(request, preview=p, payload=payload)
+
+
+@app.post("/pam/import/run")
+async def pam_import_run(request: Request):
+    me = getattr(request.state, "user", None)
+    if (why := _why_no_target_change(me)):
+        return RedirectResponse(_pam_back("targets", err=why), 303)
+    try:
+        f = await _pam_import_form(request)
+    except boundary_import.Refused as e:
+        return _pam_import_render(request, err=str(e))
+    payload = str(f.get("payload") or "")
+    fields = {k: str(f.get(k) or "") for k in ("pid", "rgid", "env")}
+    try:
+        got = await run_in_threadpool(
+            boundary_import.run, payload, f.getlist("pick"), fields,
+            (me or {}).get("email", ""))
+    except (boundary_import.Refused, pam.Refused) as e:
+        try:
+            p = await run_in_threadpool(boundary_import.plan, payload)
+        except boundary_import.Refused:
+            return _pam_import_render(request, err=str(e))
+        return _pam_import_render(request, err=str(e), preview=p,
+                                  payload=payload, fields=fields)
+    ip = _client_ip(request)
+    for r in got["created"]:
+        auth.audit(me, "pam_target_imported", r["name"],
+                   f"from Boundary {r['source_id']}"
+                   + (f" host {r['host_id']}" if r.get("host_id") else "")
+                   + f" · {r['address']}:{r['port']} {r['protocol']} · no credential",
+                   ip)
+    pl = got["plan"]
+    auth.audit(me, "pam_boundary_import", f"{len(got['created'])} created",
+               f"{pl['duplicate']} duplicate · {pl['skip']} skipped · "
+               f"{len(got['failed'])} refused · {pl['credentials_dropped']} "
+               "credential references left behind", ip)
+    n = len(got["created"])
+    msg = (f"{n} target{'s' if n != 1 else ''} imported from Boundary — none has a "
+           "credential yet; open each one to add it")
+    if got["failed"]:
+        msg += (f". {len(got['failed'])} not created: "
+                + "; ".join(f"{r['name']}: {r['reason']}" for r in got["failed"][:3]))
+    return RedirectResponse(_pam_back("targets", msg=msg), 303)
 
 
 # ── SOPs: the runbooks beside the terminal ──────────────────────
@@ -6119,6 +6420,8 @@ async def pam_request_decide(request: Request, rid: str):
     r = pam_access.get(rid)
     if not r:
         return RedirectResponse(_pam_back("requests", err="that request is gone"), 303)
+    if r.get("agent_id"):
+        return _pam_agent_decide(request, me, r, f)
     if not rbac.may_target(me, r["target_id"], "pam_approve"):
         auth.audit(me, "pam_request_decide_denied", r["target_name"], rid,
                    _client_ip(request))
@@ -6158,6 +6461,168 @@ async def pam_request_cancel(request: Request, rid: str):
                _client_ip(request))
     return RedirectResponse(_pam_back(
         "requests", msg=f"withdrew the request for {r['target_name']}"), 303)
+
+
+# ── AI agents (app/pam_agents.py) ───────────────────────────────
+def _pam_agent_decide(request: Request, me: dict, r: dict, f):
+    """An agent's request, answered by its owner -- or, where the target needs
+    a second person's yes, by somebody else holding approve on it."""
+    approve = str(f.get("action") or "") == "approve"
+    ip = _client_ip(request)
+    try:
+        got = pam_agents.decide(me, r["id"], approve, f.get("minutes"),
+                                str(f.get("confirm") or ""),
+                                str(f.get("note") or ""))
+    except pam_agents.Refused as e:
+        auth.audit(me, "pam_agent_decide_denied", r.get("target_name", ""),
+                   f"{r['id']}: {str(e)[:200]}", ip)
+        return RedirectResponse(_pam_back("requests", err=str(e)), 303)
+    a = pam_agents.agent(got["agent_id"]) or {}
+    word = "approved" if approve else "denied"
+    what = (f"one command: {got['command'][:200]}" if got.get("command")
+            else f"a {got['minutes']}-minute window")
+    auth.audit(me, f"pam_agent_{word}", got["target_name"],
+               f"agent {a.get('name', got['agent_id'])} (owner "
+               f"{a.get('owner_email', '')}) — {what} ({got['id']})"
+               + (f" — {got['note']}" if got.get("note") else ""), ip)
+    return RedirectResponse(_pam_back(
+        "requests", msg=f"{word} {a.get('name', 'the agent')} on "
+        f"{got['target_name']}"), 303)
+
+
+def _pam_agents_ctx(request: Request, me) -> dict:
+    """What the Agents tab shows: this person's agents (every agent, for an
+    administrator), the targets one could be given, and a secret just made."""
+    mine = pam_agents.visible_to(me)
+    names = {t["id"]: t for t in pam.targets(protocol="ssh",
+                                             include_inventory=False)}
+    for a in mine:
+        a["may_manage"] = pam_agents.may_manage(me, a)
+        for t in a["targets"]:
+            tt = names.get(t["id"]) or {}
+            t["name"] = tt.get("name", t["id"])
+            t["is_prod"] = bool(tt.get("is_prod"))
+            w = pam_agents.window_for(a["id"], t["id"])
+            t["window_left"] = (w["seconds_left"] // 60 + 1) if w else 0
+    new = request.session.pop("pam_agent_new", None)
+    base = _mcp_base(request)
+    return {"allowed": pam_agents.allowed(), "agents": mine,
+            "targets": pam_agents.ssh_targets_for(me),
+            "may_create": rbac.may_area(me, "pam_connect"),
+            "days": pam_agents.DAY_CHOICES, "default_days": pam_agents.DEFAULT_DAYS,
+            "limits": pam_agents.settings(),
+            "endpoint": mcp.endpoint(base),
+            "new": new,
+            "new_cmd": (f'claude mcp add --transport http envmap-agent '
+                        f'{mcp.endpoint(base)} --header "Authorization: Bearer '
+                        f'{new["secret"]}"') if new else ""}
+
+
+def _agent_or_back(request: Request, aid: str, manage: bool = True):
+    me = getattr(request.state, "user", None) or {}
+    a = pam_agents.agent(aid)
+    if not a:
+        return me, None, RedirectResponse(_pam_back("agents", err="that agent is gone"), 303)
+    ok = (pam_agents.may_manage(me, a) if manage
+          else pam_agents.may_switch_off(me, a))
+    if not ok:
+        auth.audit(me, "pam_agent_denied", a["name"], "not the owner", _client_ip(request))
+        return me, None, RedirectResponse(_pam_back(
+            "agents", err="only the agent's owner or an administrator changes it"), 303)
+    return me, a, None
+
+
+@app.post("/pam/agents/new")
+async def pam_agent_new(request: Request):
+    f = await request.form()
+    me = getattr(request.state, "user", None) or {}
+    try:
+        secret, a = pam_agents.create(me, str(f.get("name") or ""),
+                                      f.get("days"), f.getlist("targets"))
+    except pam_agents.Refused as e:
+        return RedirectResponse(_pam_back("agents", err=str(e)), 303)
+    names = {t["id"]: t["name"] for t in pam_agents.ssh_targets_for(me)}
+    auth.audit(me, "pam_agent_created", a["name"],
+               f"{a['id']} · expires {a['expires']} · targets: "
+               + ", ".join(names.get(t["id"], t["id"]) for t in a["targets"]),
+               _client_ip(request))
+    # Held in the session between this redirect and the render, never in the
+    # URL -- the same rule as an MCP token: a secret in a query string is a
+    # secret in a proxy log. Shown once, then gone.
+    request.session["pam_agent_new"] = {"id": a["id"], "name": a["name"],
+                                        "secret": secret}
+    return RedirectResponse(_pam_back("agents", msg=f"made the agent {a['name']}"), 303)
+
+
+@app.post("/pam/agents/{aid}/targets")
+async def pam_agent_targets(request: Request, aid: str):
+    f = await request.form()
+    me, a, back = _agent_or_back(request, aid)
+    if back:
+        return back
+    may = {t["id"] for t in pam_agents.ssh_targets_for(me)} \
+        if not rbac.is_admin(me) else None
+    keep = set(f.getlist("keep"))
+    add = str(f.get("add") or "")
+    changes = []
+    try:
+        for t in a["targets"]:
+            if t["id"] not in keep:
+                pam_agents.set_target(aid, t["id"], "", keep=False)
+                changes.append(f"dropped {t['id']}")
+                continue
+            got = pam_agents.set_target(aid, t["id"],
+                                        str(f.get(f"prefixes_{t['id']}") or ""))
+            if got != t["prefixes"]:
+                changes.append(f"{t['id']} allow list: " + (" | ".join(got) or "(none)"))
+        if add:
+            owner = auth.by_id(a["owner_uid"])
+            if not rbac.may_target(owner, add, "pam_connect") or \
+                    (may is not None and add not in may) or \
+                    add not in {t["id"] for t in pam_agents.ssh_targets_for(owner)}:
+                raise pam_agents.Refused("an agent may only be given SSH targets "
+                                         "its owner may connect to")
+            pam_agents.add_target(aid, add)
+            changes.append(f"added {add}")
+    except pam_agents.Refused as e:
+        return RedirectResponse(_pam_back("agents", err=str(e)), 303)
+    if changes:
+        auth.audit(me, "pam_agent_changed", a["name"], "; ".join(changes)[:400],
+                   _client_ip(request))
+    return RedirectResponse(_pam_back("agents", msg=f"saved {a['name']}"), 303)
+
+
+@app.post("/pam/agents/{aid}/off")
+async def pam_agent_off(request: Request, aid: str):
+    me, a, back = _agent_or_back(request, aid, manage=False)
+    if back:
+        return back
+    got = await run_in_threadpool(pam_agents.switch_off, aid, me.get("email", ""))
+    auth.audit(me, "pam_agent_switched_off", a["name"],
+               f"{aid} · open windows closed"
+               + (f" · {got['killed']} running command(s) stopped" if got["killed"] else ""),
+               _client_ip(request))
+    return RedirectResponse(_pam_back("agents", msg=f"switched {a['name']} off"), 303)
+
+
+@app.post("/pam/agents/{aid}/on")
+async def pam_agent_on(request: Request, aid: str):
+    me, a, back = _agent_or_back(request, aid)
+    if back:
+        return back
+    pam_agents.switch_on(aid)
+    auth.audit(me, "pam_agent_switched_on", a["name"], aid, _client_ip(request))
+    return RedirectResponse(_pam_back("agents", msg=f"switched {a['name']} on"), 303)
+
+
+@app.post("/pam/agents/{aid}/delete")
+async def pam_agent_delete(request: Request, aid: str):
+    me, a, back = _agent_or_back(request, aid)
+    if back:
+        return back
+    await run_in_threadpool(pam_agents.delete, aid)
+    auth.audit(me, "pam_agent_deleted", a["name"], aid, _client_ip(request))
+    return RedirectResponse(_pam_back("agents", msg=f"deleted {a['name']}"), 303)
 
 
 def _pam_opened_detail(just: dict) -> str:
@@ -7312,7 +7777,8 @@ async def pam_clear_sessions(request: Request):
         who=str(f.get("who") or ""), target_id=str(f.get("sess_target") or ""),
         d_from=pam._norm_date(str(f.get("sess_from") or "")),
         d_to=pam._norm_date(str(f.get("sess_to") or "")),
-        visible=rbac.visible_targets(me, "pam"))
+        visible=rbac.visible_targets(me, "pam"),
+        kind=str(f.get("sess_kind") or "") if f.get("sess_kind") in ("agent", "person") else "")
     auth.audit(getattr(request.state, "user", None), "pam_sessions_cleared",
                str(f.get("who") or "all users"), f"{gone} recording(s)",
                _client_ip(request))
@@ -7841,6 +8307,7 @@ async def settings_pam_save(request: Request):
     # as it was, for the day the install goes back to the full product.
     on = was_on if env.pam_only() else bool(f.get("enabled"))
     was_web = pam.config()["web_browser"]
+    was_agents = pam.config()["agents"]
     pam.save_config(enabled=on, allow_connect=now,
                     record_sessions=bool(f.get("record_sessions")),
                     guacd_host=f.get("guacd_host"),
@@ -7870,7 +8337,12 @@ async def settings_pam_save(request: Request):
                     web_ready_timeout=f.get("web_ready_timeout"),
                     web_page_timeout=f.get("web_page_timeout"),
                     keep_days=f.get("keep_days"),
-                    keep_mb=f.get("keep_mb"))
+                    keep_mb=f.get("keep_mb"),
+                    agents=bool(f.get("agents")),
+                    agent_max_window=f.get("agent_max_window"),
+                    agent_rate=f.get("agent_rate"),
+                    agent_output_kb=f.get("agent_output_kb"),
+                    agent_timeout=f.get("agent_timeout"))
     # Two switches, two audit lines. Turning the FEATURE on is the bigger
     # event of the two — it is what makes a recorded-session surface exist at
     # all — and reading "connections enabled" as the only record of that would
@@ -7890,6 +8362,10 @@ async def settings_pam_save(request: Request):
                    "this installation",
                    f"browsers in {pam.config()['web_cluster'] or 'no cluster'}"
                    f"/{pam.config()['web_namespace']}", _client_ip(request))
+    # And a fourth: AI agents are a new kind of caller on SSH targets.
+    if was_agents != bool(f.get("agents")):
+        auth.audit(me, "pam_agents_" + ("enabled" if f.get("agents") else "disabled"),
+                   "this installation", "", _client_ip(request))
     return RedirectResponse("/settings/pam?msg=saved", 303)
 
 
@@ -9524,6 +10000,71 @@ async def values_raw_seal(request: Request, pid: str, rgid: str, env: str,
         "text": repo.read_raw(pid, rgid, env, fname),
         "sealed_keys": _values_where(pid, rgid, env, fname)["sealed_keys"],
         "scope": f"{w['namespace']}/{w['secret_name']}"})
+
+
+@app.post("/p/{pid}/{rgid}/{env}/s/{fname}/raw/seal-finding")
+async def values_raw_seal_finding(request: Request, pid: str, rgid: str,
+                                  env: str, fname: str):
+    """Seal from the repository hygiene check: one plaintext value already IN
+    the file goes into its SealedSecret block, and its clear line goes.
+
+    The same three calls the window's seal makes (`sealing.seal_value`,
+    `repo.save_sealed_secrets`) plus the removal, all on the working copy —
+    nothing is committed here. It lands on the values window over that file,
+    where the diff is shown and commit & push is the person's own press, with
+    production's typed name if it is production. The value is read from the
+    file at this moment, handed to kubeseal and dropped: the form carries only
+    the line and the key.
+    """
+    f = await request.form()
+    me = getattr(request.state, "user", None)
+    back = "/repos/hygiene?kind=secrets&err="
+    try:
+        line = int(str(f.get("line", "0")))
+    except ValueError:
+        line = 0
+    rel = repo.rel_path(pid, rgid, env, fname)
+    text = repo.read_raw(pid, rgid, env, fname)
+    hit = next((x for x in hygiene.scan_yaml(rel, text)
+                if x["line"] == line and x["rule"] == "secret-key"
+                and x["key"] == str(f.get("key", ""))), None)
+    if not hit:
+        return RedirectResponse(back + urllib.parse.quote(
+            "that finding is no longer in the file — it may have been fixed "
+            "already; rescan to see what is left"), 303)
+    if hit.get("in_list"):
+        return RedirectResponse(back + urllib.parse.quote(
+            "the value sits inside a list, which Seal cannot move — "
+            "open the file and seal it by hand"), 303)
+    if (why := hygiene.seal_refusal(pid, rgid, env, fname)):
+        return RedirectResponse(back + urllib.parse.quote(why), 303)
+    value = hygiene.value_at(text, line, hit["path"])
+    if not value:
+        return RedirectResponse(back + urllib.parse.quote(
+            "that line no longer holds a value"), 303)
+    w = _values_where(pid, rgid, env, fname)
+    leaf = hit["path"][-1]
+    try:
+        blob = await run_in_threadpool(
+            sealing.seal_value, pid, w["cluster"], w["namespace"],
+            w["secret_name"], value)
+        del value
+        await run_in_threadpool(repo.save_sealed_secrets, pid, rgid, env, fname,
+                                {leaf: blob})
+        await run_in_threadpool(repo.remove_key_at, pid, rgid, env, fname,
+                                hit["path"])
+    except sealing.SealingError as e:
+        return RedirectResponse(back + urllib.parse.quote(str(e)[:300]), 303)
+    except Exception as e:                                    # noqa: BLE001
+        return RedirectResponse(back + urllib.parse.quote(
+            f"{type(e).__name__}: {str(e)[:300]}"), 303)
+    hygiene.forget(repo.checkout(pid, rgid, env))
+    auth.audit(me, "secret_sealed",
+               f"{(store.get_region(pid, rgid) or {}).get('name','?')}/{env}/{fname}",
+               f"{hit['key']} (line {line}) → {w['namespace']}/{w['secret_name']} "
+               f"as {leaf}, from the repository hygiene check", _client_ip(request))
+    return RedirectResponse(f"/p/{urllib.parse.quote(pid)}/{urllib.parse.quote(rgid)}"
+                            f"/{urllib.parse.quote(env)}/s/{urllib.parse.quote(fname)}", 303)
 
 
 @app.post("/p/{pid}/{rgid}/{env}/s/{fname}/raw/commit")
@@ -12323,7 +12864,11 @@ async def virt_move_start(request: Request):
 def _migrate_hosts(me) -> list[dict]:
     """Every ESXi host and Proxmox node this person may see, for the two lists.
     `why` says why a VM may not be moved from or to it (the arrows then say
-    so); `off` says why it cannot be chosen at all."""
+    so); `off` says why it cannot be chosen at all. `addr` is the address the
+    connection reaches the host at, shown beside its name (asked for on 30
+    November 2026): a Proxmox connection's is its cluster's entry point, so a
+    node shows it only when it is the connection's one node. `console` says
+    why a VM's console may not be opened from there, or "" when it may."""
     out = []
     for c in virt.store_all():
         if not rbac.may_project(me, c.get("pid") or "", "virt"):
@@ -12332,7 +12877,10 @@ def _migrate_hosts(me) -> list[dict]:
         base = {"conn": c["id"], "flavor": f, "production": bool(c.get("production")), "off": "", "node": "",
                 "why": "" if f not in ("esxi", "proxmox") else
                        (virtops.manage_why(c) or virtops.may_why(me, "admin", c.get("pid") or "")),
-                "signin": bool(vmmove.saved_signin(c)), "key": f"{c['id']}|", "name": c.get("name", "")}
+                "signin": bool(vmmove.saved_signin(c)), "key": f"{c['id']}|", "name": c.get("name", ""),
+                "addr": _host_addr(c),
+                "console": (virtops.capabilities(me, c)["console"] if f in ("esxi", "proxmox")
+                            else "a console is opened on standalone ESXi hosts and Proxmox")}
         if f == "proxmox":
             try:
                 nodes = [h["name"] for h in (virt.read(c).get("hosts") or [])]
@@ -12341,7 +12889,8 @@ def _migrate_hosts(me) -> list[dict]:
             if not nodes:
                 out.append({**base, "off": "it is not answering"})
             for n in nodes:
-                out.append({**base, "node": n, "key": f"{c['id']}|{n}", "name": f"{c.get('name', '')} · {n}"})
+                out.append({**base, "node": n, "key": f"{c['id']}|{n}", "name": f"{c.get('name', '')} · {n}",
+                            "addr": base["addr"] if len(nodes) == 1 else ""})
         elif f == "esxi":
             out.append(base)
         elif f == "vcenter":
@@ -12351,10 +12900,22 @@ def _migrate_hosts(me) -> list[dict]:
     return sorted(out, key=lambda h: h["name"].lower())
 
 
+def _host_addr(c: dict) -> str:
+    """The address a connection reaches its hypervisor at, as typed: the host
+    part of its URL, without scheme or port."""
+    try:
+        return urllib.parse.urlsplit(str(c.get("base_url") or "")).hostname or ""
+    except ValueError:
+        return ""
+
+
 def _migrate_job(j: dict) -> dict:
-    """A move as the migration page draws it: no log but its last line."""
+    """A move as the migration page draws it: no log but its last line.
+    `new_vm` is the new VM's id on the other host once it is made, so the
+    page can open the console of whichever VM the system is on."""
     log = j.get("log") or []
     return {"id": j["id"], "state": j.get("state", ""), "running": j["id"] in vmmove._running,
+            "new_vm": str((j.get("built") or {}).get("vm") or ""),
             "created": j.get("created", 0), "times": j.get("times") or {},
             "name": j["src"].get("name", ""), "vm": j["src"].get("vm", ""),
             "from": {"key": f"{j['src']['conn']}|{j['src'].get('node', '')}", "name": j["src"].get("conn_name", "")
@@ -12364,6 +12925,7 @@ def _migrate_job(j: dict) -> dict:
             "last": (log[-1]["text"] if log else "")[:300],
             "last_kind": (log[-1].get("kind") if log else "") or "",
             "mode": j.get("mode") or "live", "progress": j.get("progress") or {},
+            "online": bool((j.get("built") or {}).get("online")),
             "why": (j.get("why") or "")[:900],
             "passes": sum(1 for e in log if e.get("kind") == "guest" and e.get("text", "").startswith("disks: pass"))}
 
@@ -12397,27 +12959,31 @@ async def virt_migrate_vms(request: Request, c: str = "", node: str = "", refres
     for j in await run_in_threadpool(vmmove.all_jobs):
         if j.get("state") in vmmove.DONE:
             continue
+        # by node as well as by id: inside one Proxmox cluster the VM keeps its
+        # id, and it is moving on the node it leaves, not arriving there
         if j["src"]["conn"] == conn["id"]:
-            moving[str(j["src"]["vm"])] = j["id"]
-        if j["dst"]["conn"] == conn["id"] and (j.get("built") or {}).get("vm"):
+            moving[(j["src"].get("node") or "", str(j["src"]["vm"]))] = j["id"]
+        if j["dst"]["conn"] == conn["id"] and (j.get("built") or {}).get("vm") and j.get("mode") not in ("cluster", "storage"):
             # the new VM of a move under way: it is this host's already, and not yet a VM to move
-            arriving[str(j["built"]["vm"])] = j["id"]
+            arriving[(j["dst"].get("node") or "", str(j["built"]["vm"]))] = j["id"]
     vms = []
     for g in data.get("guests") or []:
         if node and g.get("host") != node:
             continue
+        at = (g.get("host") or "", str(g["id"])) if conn.get("type") == "proxmox" else ("", str(g["id"]))
         state = (g.get("state") or "").lower()
         live, off = state in LIVE, state in OFF
         why = "" if g.get("kind") == "VM" else f"a {g.get('kind') or 'guest'}: EnvMap Move moves virtual machines"
-        if arriving.get(str(g["id"])):
+        if arriving.get(at):
             why = "it is arriving here: its move is still under way"
         elif vmmove.coldside._NAME.match(g.get("name") or ""):
             why = "EnvMap Move's own helper: it is removed when its move ends"
         elif not why and not live and not off:
-            why = f"{state or 'in a state that could not be read'}: resume it, or power it off, and it can be moved"
+            why = vmmove.halted_why(state).removeprefix("the VM is ")
         vms.append({"id": str(g["id"]), "name": g.get("name", ""), "live": live, "off": off, "why": why,
+                    "kind": "lxc" if g.get("kind") == "container" else "qemu",
                     "cores": g.get("cores"), "mem_gib": g.get("mem_gib"), "ip": g.get("ip") or "",
-                    "moving": moving.get(str(g["id"]), ""), "arriving": arriving.get(str(g["id"]), "")})
+                    "moving": moving.get(at, ""), "arriving": arriving.get(at, "")})
     vms.sort(key=lambda v: (not v["live"], v["name"].lower()))
     return JSONResponse({"ok": True, "vms": vms})
 
@@ -12440,12 +13006,12 @@ def _migrate_go(me, p: dict, ip: str) -> dict:
     fill = vmmove.autofill(me, p)
     form, needs = fill["form"], dict(fill["needs"])
     out = {k: fill[k] for k in ("cards", "networks", "iso_storages", "name", "flavors", "signin", "disks_gib",
-                                "saved_for", "power")}
+                                "saved_for", "power", "kind", "local")}
     out["storages"] = [{"name": s["name"], "free_gib": s.get("free_gib")} for s in fill["storages"]]
     out["chosen"] = {"storage": form.get("storage", ""), "iso_storage": form.get("iso_storage", "")}
-    if fill["power"] not in ("running", "stopped"):
-        raise vmmove.MoveError(f"the VM is {fill['power'] or 'in a state that could not be read'}: resume it, "
-                               "or power it off, and it can be moved")
+    if fill["power"] not in ("running", "stopped") and not (fill["power"] == "paused"
+                                                          and fill["kind"] in ("cluster", "storage")):
+        raise vmmove.MoveError(vmmove.halted_why(fill["power"]))
     if needs or p.get("ask"):
         # something only the person can say, or they asked to see the choices first
         return {"ok": True, "started": False, "needs": needs, "problems": [], "notes": [], **out}
@@ -12489,6 +13055,53 @@ async def virt_migrate_go(request: Request):
     except VirtError as e:
         auth.audit(me, "virt_vm_move_refused", _move_where(p), str(e)[:300], _client_ip(request))
         return JSONResponse({"ok": False, "error": str(e)})
+
+
+@app.post("/virt/migrate/bootprep")
+async def virt_migrate_bootprep(request: Request):
+    """Before the page's shut-down way: VMware's disk driver into the running
+    system's start-up image, so that the powered-off copy starts on ESXi's
+    paravirtual SCSI (F115). Done before the shutdown, while something in the
+    system can still be asked."""
+    me = getattr(request.state, "user", None)
+    p = await _move_body(request)
+    if p is None:
+        return JSONResponse({"ok": False, "error": "a JSON body"}, 415)
+    src_conn, dst_conn = _virt_conn(request, p.get("c", "")), _virt_conn(request, p.get("to", ""))
+    if not src_conn or not dst_conn:
+        return JSONResponse({"ok": False, "error": "unknown connection"}, 404)
+    where = _move_where(p)
+    try:
+        said = await run_in_threadpool(_bootprep, me, src_conn, dst_conn, p)
+    except VirtError as e:
+        auth.audit(me, "virt_vm_bootprep_refused", where, str(e)[:300], _client_ip(request))
+        return JSONResponse({"ok": False, "error": str(e)})
+    auth.audit(me, "virt_vm_bootprep", where, said[:300], _client_ip(request))
+    return JSONResponse({"ok": True, "said": said, "disk_bus": "pvscsi"})
+
+
+def _bootprep(me, src_conn: dict, dst_conn: dict, p: dict) -> str:
+    why = vmmove.may_move(me, src_conn, dst_conn)
+    if why:
+        raise VirtError(why)
+    if virtops.flavor(src_conn) != "proxmox" or virtops.flavor(dst_conn) != "esxi":
+        raise VirtError("this is for a Linux VM going from Proxmox to ESXi powered off")
+    src = vmmove.side(src_conn, str(p.get("node", "")), str(p.get("vm", "")))
+    facts = src.facts()
+    if facts.get("power") != "running":
+        raise VirtError("the VM is not running, so nothing in it can be asked")
+    if moveside.not_linux(facts):
+        raise VirtError("the VM's settings do not say it runs Linux")
+    if src_conn.get("production") and str(p.get("confirm", "")).strip() != str(facts.get("name") or "").strip():
+        raise VirtError(f"a production hypervisor is involved: type {facts.get('name')} to confirm")
+    code, out = src.exec(vmmove.BOOT_LIST, 120)
+    lacks = vmmove.boot_lacks(vmmove.parse_kv(out), "esxi")
+    if lacks is None:
+        raise VirtError("the system's start-up image could not be read (no image at /boot for its kernel, or no "
+                        "lsinitrd or lsinitramfs), so whether it has VMware's disk driver is not known")
+    if not lacks:
+        return "its start-up image already carries VMware's disk driver"
+    return vmmove.boot_add(src, lacks)
 
 
 @app.post("/virt/migrate/cpumask")
@@ -12540,6 +13153,84 @@ async def virt_migrate_cpumask_state(request: Request, id: str = ""):
     if not st or not _virt_conn(request, st.get("conn", "")):
         return JSONResponse({"ok": False, "error": "unknown restart"}, 404)
     return JSONResponse({"ok": True, "job": cpumask.public(st)})
+
+
+@app.post("/virt/migrate/poweroff")
+async def virt_migrate_poweroff(request: Request):
+    """Ask a Proxmox VM's own system to power off cleanly (systemctl poweroff,
+    through its guest agent), for "Shut it down, then move it powered off"
+    when Proxmox's shutdown has had no effect (F126: a system without D-Bus
+    ignores it). Never forced: the system shuts itself down."""
+    me = getattr(request.state, "user", None)
+    p = await _move_body(request)
+    if p is None:
+        return JSONResponse({"ok": False, "error": "a JSON body"}, 415)
+    src_conn = _virt_conn(request, p.get("c", ""))
+    if not src_conn:
+        return JSONResponse({"ok": False, "error": "unknown connection"}, 404)
+    where = _move_where(p)
+    try:
+        asked = await run_in_threadpool(_poweroff_inside, me, src_conn, p)
+    except VirtError as e:
+        auth.audit(me, "virt_vm_poweroff_inside_refused", where, str(e)[:300], _client_ip(request))
+        return JSONResponse({"ok": False, "error": str(e)})
+    auth.audit(me, "virt_vm_poweroff_inside", where, "asked the system to power off (systemctl poweroff)"
+               if asked else "its guest agent did not take the command", _client_ip(request))
+    return JSONResponse({"ok": True, "asked": asked})
+
+
+def _poweroff_inside(me, src_conn: dict, p: dict) -> bool:
+    if virtops.flavor(src_conn) != "proxmox":
+        raise VirtError("asking the system itself is for a Proxmox VM; ESXi shuts it down through VMware Tools")
+    side = moveside.Pve(src_conn, str(p.get("node", "")), str(p.get("vm", "")))
+    name = str(side.config().get("name") or side.vmid)
+    # powering a VM off is the power right, with a production host's name check
+    virtops.gate(me, src_conn, "vm.shutdown", str(p.get("confirm", "")), name)
+    if side.status() != "running":
+        return False
+    return side.poweroff_inside()
+
+
+@app.post("/virt/migrate/balloon")
+async def virt_migrate_balloon(request: Request):
+    """Restart a running Proxmox VM once without its memory balloon, whose
+    removal crashes kernels from Linux 6.11 (app/balloonoff.py), so it can
+    move while it runs."""
+    me = getattr(request.state, "user", None)
+    p = await _move_body(request)
+    if p is None:
+        return JSONResponse({"ok": False, "error": "a JSON body"}, 415)
+    src_conn, dst_conn = _virt_conn(request, p.get("c", "")), _virt_conn(request, p.get("to", ""))
+    if not src_conn or not dst_conn:
+        return JSONResponse({"ok": False, "error": "unknown connection"}, 404)
+    where = _move_where(p)
+    try:
+        st = await run_in_threadpool(_balloon_start, me, src_conn, dst_conn, p, _client_ip(request))
+    except VirtError as e:
+        auth.audit(me, "virt_vm_balloon_off_refused", where, str(e)[:300], _client_ip(request))
+        return JSONResponse({"ok": False, "error": str(e)})
+    return JSONResponse({"ok": True, "job": balloonoff.public(st)})
+
+
+def _balloon_start(me, src_conn: dict, dst_conn: dict, p: dict, ip: str) -> dict:
+    why = vmmove.may_move(me, src_conn, dst_conn)
+    if why:
+        raise VirtError(why)
+    if virtops.flavor(src_conn) != "proxmox":
+        raise VirtError("the balloon device is a Proxmox setting")
+    side = moveside.Pve(src_conn, str(p.get("node", "")), str(p.get("vm", "")))
+    name = str(side.config().get("name") or side.vmid)
+    # powering a VM off and on is the power right, with a production host's name check
+    virtops.gate(me, src_conn, "vm.shutdown", str(p.get("confirm", "")), name)
+    return balloonoff.start(me, src_conn, side.node, str(side.vmid), ip)
+
+
+@app.get("/virt/migrate/balloon")
+async def virt_migrate_balloon_state(request: Request, id: str = ""):
+    st = balloonoff.get(id)
+    if not st or not _virt_conn(request, st.get("conn", "")):
+        return JSONResponse({"ok": False, "error": "unknown restart"}, 404)
+    return JSONResponse({"ok": True, "job": balloonoff.public(st)})
 
 
 @app.get("/virt/moves", response_class=HTMLResponse)
@@ -12601,7 +13292,15 @@ async def virt_move_decide(request: Request):
         return JSONResponse({"ok": False, "error": "back, keep or stop"}, 400)
     where = f"{job['src']['conn_name']}/{job['src']['name']} -> {job['dst']['conn_name']}"
     try:
-        if what == "stop":
+        if what == "stop" and job.get("mode") == "cluster":
+            # Proxmox stops its migration, and the VM carries on where it was
+            from . import pvemigrate
+            await run_in_threadpool(pvemigrate.cancel, me, job["id"])
+        elif what == "stop" and job.get("mode") == "storage":
+            # Proxmox stops moving the disk it is on; that disk stays where it was
+            from . import pvestore
+            await run_in_threadpool(pvestore.cancel, me, job["id"])
+        elif what == "stop":
             # a powered-off move, stopped while it copies: undone, the VM was never changed
             from . import coldmove
             await run_in_threadpool(coldmove.cancel, me, job["id"])
@@ -14053,6 +14752,16 @@ async def certs_page(request: Request, id: str = "", new: str = "",
     """
     every = await run_in_threadpool(certs.orders)
     order = next((o for o in every if o["id"] == id), None) if id else None
+    # Whether THIS certificate could renew by itself asks the DNS provider,
+    # so it is worked out for the one order on screen, never for the list.
+    autopilot = None
+    if order and order["status"] == "ready" and not order["external"] \
+            and not order["replaced_by"]:
+        try:
+            autopilot = await run_in_threadpool(certs.eligibility,
+                                                certs._row(order["id"]))
+        except Exception as e:                                # noqa: BLE001
+            autopilot = {"ok": False, "why": f"could not be checked ({e})"}
     terms = ""
     if new:
         # The subscriber agreement is the CA's, not ours, so it is fetched and
@@ -14067,7 +14776,7 @@ async def certs_page(request: Request, id: str = "", new: str = "",
             cas=certs.CAS, key_types=certs.KEY_TYPES,
             subject_fields=certs.SUBJECT_FIELDS, p12_modes=certs.P12_MODES,
             key_sources=certs.KEY_SOURCES, reusable=certs.reusable(every),
-            terms=terms, msg=msg, err=err))
+            autopilot=autopilot, terms=terms, msg=msg, err=err))
 
 
 def _cert_or_404(oid: str) -> dict:
@@ -14214,7 +14923,8 @@ async def certs_renew(request: Request, oid: str):
     same = str(f.get("same_key", "")) == "1"
     try:
         new_id = await run_in_threadpool(certs.renew, oid,
-                                         (me or {}).get("id", ""), same)
+                                         (me or {}).get("id", ""), same,
+                                         (me or {}).get("email", ""))
     except certs.CertError as e:
         return RedirectResponse(f"/certs?id={oid}&err="
                                 + urllib.parse.quote(str(e)[:400]), 303)
@@ -14222,6 +14932,70 @@ async def certs_renew(request: Request, oid: str):
                "keeping the same private key" if same else "with a new key",
                _client_ip(request))
     return RedirectResponse(f"/certs?id={new_id}", 303)
+
+
+@app.post("/certs/{oid}/auto")
+async def certs_auto(request: Request, oid: str):
+    """Turn renewing-by-itself on or off for one issued certificate.
+
+    TWO GRANTS, because two things happen: the certificate is the `certs`
+    area's (the middleware already checked it), and the renewal will WRITE
+    DNS records through an Edge & DNS connection — so turning it on also needs
+    the `edge` area on that connection's project. Somebody who may not touch
+    the DNS must not be able to arrange for the portal to touch it for them.
+    """
+    got = _cert_or_404(oid)
+    f = await request.form()
+    me = getattr(request.state, "user", None)
+    on = str(f.get("on", "")) == "1"
+    who = (me or {}).get("email", "") or "someone"
+    back = f"/certs?id={urllib.parse.quote(oid)}"
+    if on:
+        ok = await run_in_threadpool(certs.eligibility, certs._row(oid))
+        for rt in (ok.get("route") or {}).get("routes", {}).values():
+            if not rbac.may_project(me, rt.get("pid") or "", "edge"):
+                auth.audit(me, "cert_auto_refused", ", ".join(got["domains"])[:200],
+                           f"no edge access to {rt.get('conn_name', '')}",
+                           _client_ip(request))
+                return RedirectResponse(back + "&err=" + urllib.parse.quote(
+                    f"turning this on lets EnvMap write DNS records through "
+                    f"“{rt.get('conn_name', '')}”, and your roles do not "
+                    f"include Edge & DNS there"), 303)
+    try:
+        res = await run_in_threadpool(certs.set_auto, oid, on, who)
+    except certs.CertError as e:
+        auth.audit(me, "cert_auto_refused", ", ".join(got["domains"])[:200],
+                   str(e)[:300], _client_ip(request))
+        return RedirectResponse(back + "&err=" + urllib.parse.quote(
+            str(e)[:400]), 303)
+    auth.audit(me, "cert_auto_on" if on else "cert_auto_off",
+               ", ".join(got["domains"])[:200],
+               res.get("why", "")[:300] if on else "renewal needs a person again",
+               _client_ip(request))
+    return RedirectResponse(back + "&msg=" + urllib.parse.quote(
+        "this certificate now renews by itself" if on else
+        "renewing by itself is off — renewal needs you"), 303)
+
+
+@app.post("/certs/{oid}/retry")
+async def certs_retry(request: Request, oid: str):
+    """Deal with a failed automatic renewal by trying it again now."""
+    got = _cert_or_404(oid)
+    me = getattr(request.state, "user", None)
+    back = f"/certs?id={urllib.parse.quote(oid)}"
+    try:
+        new_id = await run_in_threadpool(
+            certs.retry_now, oid, (me or {}).get("email", "") or "someone",
+            (me or {}).get("id", ""))
+    except certs.CertError as e:
+        auth.audit(me, "cert_renew_failed", ", ".join(got["domains"])[:200],
+                   str(e)[:300], _client_ip(request))
+        return RedirectResponse(back + "&err=" + urllib.parse.quote(
+            str(e)[:400]), 303)
+    auth.audit(me, "cert_renew", ", ".join(got["domains"])[:200],
+               f"retried the automatic renewal: new order {new_id}",
+               _client_ip(request))
+    return RedirectResponse(f"/certs?id={urllib.parse.quote(new_id)}", 303)
 
 
 @app.post("/certs/{oid}/attach")
@@ -15195,7 +15969,7 @@ async def admin_users_update(request: Request, uid: str):
         if problem:
             return RedirectResponse(f"/admin/users?err={problem}", 303)
         auth.set_password(uid, str(f.get("password")))
-        gone = mcp.revoke_for_user(uid)
+        gone = mcp.revoke_for_user(uid) + pam_agents.off_for_user(uid, "password reset")
         auth.audit(me, "password_reset", (auth.by_id(uid) or {}).get("email", uid),
                    f"{gone} AI client token(s) revoked" if gone else "",
                    ip=_client_ip(request))
@@ -15478,7 +16252,7 @@ async def reset_submit(request: Request, token: str):
     except ValueError as e:
         return RedirectResponse(
             f"/reset/{token}?err={urllib.parse.quote(str(e))}", 303)
-    gone = mcp.revoke_for_user(u["id"])
+    gone = mcp.revoke_for_user(u["id"]) + pam_agents.off_for_user(u["id"], "password reset")
     auth.audit(u, "password_reset", u["email"],
                "; ".join(x for x in (
                    "authenticator cleared too" if not u.get("mfa_enrolled") else "",
@@ -15573,6 +16347,7 @@ async def admin_users_delete(request: Request, uid: str):
     # accountable for it — and it would keep answering as a user who is gone.
     mcp.drop_for_user(uid)
     doctor_cli.signin_forget(uid)      # a sign-in to somebody's Claude outliving their account
+    pam_agents.drop_for_user(uid)      # and an AI agent outliving its owner
     # Same reasoning for a passkey. The login route looks the account up from
     # the credential and refuses a missing one, so an orphan cannot sign in —
     # but leaving rows keyed to a deleted account means the next person given
@@ -15794,6 +16569,67 @@ def pipeline_log_body(request: Request, conn: str = "", ref: str = "",
     return templates.TemplateResponse(
         request, "pipeline_log_body.html",
         ctx(request, log=got, max_bytes=ci.LOG_BYTES))
+
+
+# ── the pipeline hall: one CI connection in the 3D view ────────
+def _ci_read(request: Request, conn: str) -> tuple[dict | None, str]:
+    """The CI connection this person may read, or why not: the Pipelines area,
+    then the connection's own project, the gates of the Pipelines page."""
+    me = _may(request, "pipelines")
+    if not me:
+        return None, "you do not have Pipelines"
+    sel = next((c for c in store.all_ci() if c["id"] == conn), None)
+    if not sel:
+        return None, "no such CI connection"
+    if not rbac.may_project(me, sel.get("pid") or "", "pipelines"):
+        return None, "that CI connection is in a project outside your roles"
+    return sel, ""
+
+
+@app.get("/pipelines/3d", response_class=HTMLResponse)
+def pipeline_scene_page(request: Request, conn: str = "", look: str = ""):
+    """A CI connection's pipelines drawn the way a cluster's pods are: the same
+    page and the same script, told `pipes` (see `app/pipescene.py`)."""
+    sel, why = _ci_read(request, conn)
+    if why:
+        return templates.TemplateResponse(
+            request, "cluster_3d.html", ctx(request, pid="", cid="", sel=None, err=why), status_code=403)
+    fresh = _new_look(request, look)
+    label = ci.PROVIDERS.get(sel.get("type"), {}).get("label", sel.get("type", ""))
+    return _keep_look(request, templates.TemplateResponse(
+        request, "cluster_3d.html",
+        ctx(request, pid=sel.get("pid") or "", cid=sel["id"], sel={"name": sel.get("name") or label},
+            err="", new_look=fresh, proto_stamp=_proto_stamp() if fresh else 0, bare=True,
+            pipes=True, pipes_conn=sel["id"], pipes_type=sel.get("type", ""), proj_name=label, is_prod=False)), look)
+
+
+@app.get("/pipelines/3d.json")
+def pipeline_scene_json(request: Request, conn: str = "", refresh: str = ""):
+    sel, why = _ci_read(request, conn)
+    if why:
+        return JSONResponse({"error": why}, 200)
+    got = pipescene.collect(sel, refresh=bool(refresh))
+    label = ci.PROVIDERS.get(sel.get("type"), {}).get("label", sel.get("type", ""))
+    return JSONResponse({**got, "cluster": {"name": sel.get("name") or label, "context": label},
+                         "can": {"act": False, "prod": False,
+                                 "why": "EnvMap reads pipelines; it cannot start or stop a build"}})
+
+
+@app.get("/pipelines/3d/log.json")
+def pipeline_scene_log(request: Request, conn: str = "", ref: str = ""):
+    """The end of a pipeline's log, the failed job's when one failed: what the
+    Pipelines page's log window opens on, cut to what a conversation shows."""
+    sel, why = _ci_read(request, conn)
+    if why:
+        return JSONResponse({"error": why, "text": ""}, 200)
+    got = ci.log(sel, ref)
+    # read like the log window's, so audited like it
+    auth.audit(getattr(request.state, "user", None), "pipeline_log",
+               f"{sel.get('name', conn)}:{ref}", (got.get("job") or {}).get("name", ""),
+               _client_ip(request))
+    lines = got.get("lines") or []
+    return JSONResponse({"error": got.get("note", "") if not lines else "",
+                         "text": "\n".join(str(x) for x in lines[-80:])})
 
 
 @app.get("/pipelines", response_class=HTMLResponse)
@@ -16190,7 +17026,20 @@ def security_page(request: Request, platform: str = "", conn: str = "",
             tab=tab, sev=sev, q=q, group=group, offset=max(0, offset),
             fstatus=status if status in security.STATUSES else "",
             statuses_meta=security.STATUSES,
+            hyg=_hygiene_tile(request) if level == "hub" else None,
             msg=msg, err=err))
+
+
+def _hygiene_tile(request: Request) -> dict | None:
+    """The repository hygiene count for the Security hub — for people who may
+    open it (the `config` area), from the scan cache only."""
+    me = getattr(request.state, "user", None)
+    if not (me and rbac.may_area(me, "config")):
+        return None
+    try:
+        return hygiene.count(me)
+    except Exception:                                         # noqa: BLE001
+        return None
 
 
 # ── security connection management (Settings) ──────────────────

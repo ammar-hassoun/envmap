@@ -776,7 +776,8 @@ def test_script(got: dict) -> None:
           and "saySend(picks[n - 1])" in src and "!this.value && n >= 1" in src)
     check("a line typed to the doctor is sent as words to the doctor's own route, and the page offers the field",
           "say: text" in src[src.index("function saySend(text)"):src.index("function saySend(text)") + 500]
-          and "'/clusters/3d/doctor.json'" in src[src.index("function saySend(text)"):src.index("function saySend(text)") + 300]
+          and "fetch(DOCTOR_URL, { method: 'POST'" in src[src.index("function saySend(text)"):src.index("function saySend(text)") + 300]
+          and "var DOCTOR_URL = PIPES ? '/pipelines/3d/doctor.json' : '/clusters/3d/doctor.json';" in src
           and "if (k === 't' && !e.repeat) {" in src)
     # A pod's talk window covered the "press T" prompt and swallowed the T, so
     # a question the doctor was waiting on could be neither seen nor answered;

@@ -119,6 +119,10 @@ func debugfs() (string, error) {
 }
 
 func startTracer(d copyDisk, idx int) (*tracer, error) {
+	return setupTracer(d, idx, true)
+}
+
+func setupTracer(d copyDisk, idx int, retry bool) (*tracer, error) {
 	dbg, err := debugfs()
 	if err != nil {
 		return nil, err
@@ -135,7 +139,24 @@ func startTracer(d copyDisk, idx int) (*tracer, error) {
 	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, dev.Fd(), blkTraceSetup, uintptr(unsafe.Pointer(&setup[0]))); e != 0 {
 		dev.Close()
 		if e == syscall.EBUSY {
-			return nil, fmt.Errorf("%s is already being traced by something else", d.Name)
+			// a trace is set on the disk already: taken down if nobody reads it
+			// (left behind by a move or a blktrace that ended), refused with its
+			// reader otherwise (tracestale.go, F135)
+			if who := traceReaders("/proc", d.Name, os.Getpid()); len(who) > 0 {
+				return nil, fmt.Errorf("the writes to %s are already traced by %s, and a disk takes one trace at a time: "+
+					"stop it for the move, or move the VM powered off; nothing was frozen", d.Name, strings.Join(who, ", "))
+			}
+			if !retry {
+				return nil, fmt.Errorf("a write trace was set on %s again as soon as the one nobody read was taken down: "+
+					"something on this system sets one; move the VM powered off; nothing was frozen", d.Name)
+			}
+			if err := takeDownTrace(d.Name); err != nil {
+				return nil, fmt.Errorf("a write trace nobody reads is set on %s and cannot be taken down (%v): move the VM "+
+					"powered off; nothing was frozen", d.Name, err)
+			}
+			fmt.Printf("disks: a write trace nobody read was set on %s (a move before this one ended without taking it "+
+				"down, or a blktrace that was stopped); it is taken down\n", d.Name)
+			return setupTracer(d, idx, false)
 		}
 		return nil, fmt.Errorf("cannot follow writes to %s: %w", d.Name, e)
 	}
@@ -626,7 +647,7 @@ func ownDrivers() {
 				if _, err := os.Stat(dir + "/driver"); err == nil {
 					continue
 				}
-				if a, err := os.ReadFile(dir + "/modalias"); err == nil && len(a) > 1 {
+				if a, err := os.ReadFile(dir + "/modalias"); err == nil && len(a) > 1 && !receiverSkips(strings.TrimSpace(string(a))) {
 					modprobeCmd("-q", "-b", strings.TrimSpace(string(a))).Run()
 				}
 			}

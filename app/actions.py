@@ -286,9 +286,55 @@ def _dns_change(user, a, ip):
             "target": f"{sel.get('name', '')} · {line[:300]}"}
 
 
+def _hygiene_platform(user, a) -> dict | None:
+    """The repository hygiene check as one more platform: file, line, key and
+    rule for every finding in the checkouts this person's projects read, from
+    the scan cache. Never a value — the cache does not hold one to give.
+    Needs the `config` area as well, because that is the area of the files."""
+    from . import hygiene
+    if not rbac.may_area(user, "config"):
+        return None
+    rep = hygiene.report(user)
+    sev = (a.get("severity") or "").lower()
+    q = (a.get("search") or "").lower()
+    try:
+        lim = max(1, min(int(a.get("limit") or 25), 100))
+    except ValueError:
+        lim = 25
+    rows = []
+    for r in rep["repos"]:
+        for f in r["findings"]:
+            if sev and f["severity"] != sev:
+                continue
+            if q and q not in f["label"].lower() and q not in f["file"].lower():
+                continue
+            row = {"title": f["label"], "severity": f["severity"], "rule": f["rule"],
+                   "repository": r["url"], "branch": r["branch"],
+                   "file": f["file"], "line": f["line"], "key": f["key"]}
+            if f["rule"] == "action-unpinned":
+                row["action"] = f"{f.get('action')}@{f.get('ref')}"
+                if (f.get("resolved") or {}).get("sha"):
+                    row["points_at"] = f["resolved"]["sha"]
+            if f.get("seal") and not f["seal"]["why"]:
+                row["seal_in"] = (f"/p/{f['seal']['pid']}/{f['seal']['rgid']}/"
+                                  f"{f['seal']['env']}/s/{f['seal']['fname']}")
+            rows.append(row)
+    return {"connection": "Repository hygiene", "platform": "envmap",
+            "total": len(rows), "pending_scans": rep["pending"],
+            "findings": rows[:lim]}
+
+
 def _security_findings(user, a, ip):
     conns = [c for c in store.all_sec() if rbac.may_project(user, c.get("pid") or "", "security")]
+    want = str(a.get("connection") or "").strip().lower()
+    hyg = (_hygiene_platform(user, a)
+           if want in ("", "repository hygiene", "hygiene", "envmap") else None)
+    if want in ("repository hygiene", "hygiene", "envmap"):
+        conns = []
     if not conns:
+        if hyg is not None:
+            return {"summary": f"repository hygiene: {hyg['total']} finding(s)",
+                    "doc": {"platforms": [hyg]}}
         return {"summary": "no security platform you may read", "doc": {"platforms": []}}
     pick = [_pick_conn(conns, a["connection"], "security")] if a.get("connection") else conns
     try:
@@ -307,7 +353,60 @@ def _security_findings(user, a, ip):
                     "total": got.get("total"),
                     "findings": [{k: r.get(k) for k in keep if r.get(k) not in (None, "")}
                                  for r in got.get("rows") or []]})
+    if hyg is not None:
+        out.append(hyg)
     return {"summary": f"{len(out)} security platform(s), worst first", "doc": {"platforms": out}}
+
+
+def _pipeline_log(user, a, ip):
+    """One pipeline's last run, read the way its hall shows it: the stages, the
+    first that failed, and the end of the log. Asked for on 22 November 2026,
+    so the doctor called to a failing pipeline can say why it fails; the
+    `pipelines` tool lists pipelines and stops there."""
+    from . import ci, pipescene
+    conns = [c for c in store.all_ci() if rbac.may_project(user, c.get("pid") or "", "pipelines")]
+    if not conns:
+        raise Denied("no CI connection you may read")
+    pick = [_pick_conn(conns, a["connection"], "CI")] if a.get("connection") else conns
+    want = str(a.get("pipeline", "")).strip().lower()
+    try:
+        lim = max(1, min(int(a.get("lines") or 60), 200))
+    except ValueError:
+        lim = 60
+    hits = []
+    for c in pick:
+        try:
+            rows = ci.jobs(c)
+        except Exception:                                     # noqa: BLE001 - another connection may still have it
+            continue
+        for j in rows:
+            name = str(j.get("name") or "")
+            if want in (name.lower(), f"{pipescene.lane_of(j, c)}/{name}".lower()):
+                hits.append((c, j))
+    if not hits:
+        raise Denied(f"no pipeline called “{a.get('pipeline', '')}” on a CI connection you may read; "
+                     "the pipelines tool lists them")
+    if len(hits) > 1:
+        raise Denied("more than one pipeline answers to that name: say which connection ("
+                     + ", ".join(sorted({str(c.get('name') or c.get('id')) for c, _ in hits})) + ")")
+    c, j = hits[0]
+    ref = j.get("ref") or ""
+    st = ci.stages(c, ref) if ref else {"stages": [], "failed": None, "note": "this run cannot be opened"}
+    lg = ci.log(c, ref) if ref else {"lines": [], "note": "this run cannot be opened"}
+    lines = [str(x) for x in (lg.get("lines") or [])]
+    failed = st.get("failed")
+    doc = {"connection": c.get("name") or c.get("id"), "provider": c.get("type", ""),
+           "pipeline": j.get("name"), "lane": pipescene.lane_of(j, c), "status": j.get("status"),
+           "build": j.get("number"), "branch": j.get("branch") or "", "started": j.get("started") or "",
+           "health": j.get("health"), "url": j.get("url") or "",
+           "last_success": j.get("last_success") or {}, "last_failure": j.get("last_failure") or {},
+           "stages": [{"name": s.get("name"), "status": s.get("status"), "duration": s.get("duration") or "",
+                       "steps": [{"name": x.get("name"), "status": x.get("status")} for x in s.get("steps") or []]}
+                      for s in st.get("stages") or []],
+           "failed_at": failed, "stages_note": st.get("note", ""),
+           "log": lines[-lim:], "log_note": lg.get("note", "") if not lines else ""}
+    where = (f" at {failed['stage']}" + (f" → {failed['step']}" if failed.get("step") else "")) if failed else ""
+    return {"summary": f"{j.get('name')}: {j.get('status')}{where}", "doc": doc}
 
 
 def _cert_renew(user, a, ip):
@@ -317,14 +416,24 @@ def _cert_renew(user, a, ip):
            or next((r for r in every if want and want in " ".join(r.get("domains") or [r.get("name", "")]).lower()), None))
     if not row:
         raise Denied("no certificate order matches that; the certificates tool lists them")
+    if row.get("replaced_by"):
+        raise Denied(f"that certificate was already renewed: order {row['replaced_by']} replaced it")
     keep = a.get("same_key")
     try:
         new = certs.renew(row["id"], (user or {}).get("id", ""), True if keep is None else bool(keep))
     except certs.CertError as e:
         raise Denied(str(e)) from e
+    # The SAME two outcomes the page shows: a certificate set to renew by
+    # itself had its records written through the DNS token, and one that is
+    # not waits for a person to publish them.
+    if row.get("auto_on"):
+        how = ("it renews by itself, so the DNS records were written through the DNS token and "
+               "the order carries on without anybody; the Certificates page shows its progress.")
+    else:
+        how = ("renewal needs a person: the DNS records it needs are on the Certificates page, "
+               "and the dns_change tool can publish them.")
     return {"summary": "renewal ordered: a new order for the same names",
-            "detail": f"new order {new}. If it is proved by DNS, the records it needs are on the "
-                      f"Certificates page, and the dns_change tool can publish them.",
+            "detail": f"new order {new}. " + how,
             "target": f"{row.get('name') or row['id']} → {new}"}
 
 
@@ -1096,8 +1205,11 @@ CATALOGUE: dict[str, dict] = {
         "needs": ["certs"], "changes": True, "audit": "cert_renew",
         "help": "Opens a new ACME order for the same names as an existing one "
                 "(renewal is issuance). Name the order by its id or one of its "
-                "names, as the certificates tool lists them. Keeps the private "
-                "key unless same_key is false.",
+                "names, as the expiry tool lists them. Keeps the private "
+                "key unless same_key is false. A certificate set to renew by "
+                "itself has its DNS records written through the Edge & DNS "
+                "token; any other waits for a person to publish them. When "
+                "the old certificate is issued its successor replaces it.",
         "args": {"order": {"required": True, "help": "order id, or one of its domain names"},
                  "same_key": {"kind": "bool", "help": "keep the private key (default true)"}},
         "run": _cert_renew,
@@ -1134,12 +1246,28 @@ CATALOGUE: dict[str, dict] = {
         "needs": ["security"], "changes": False,
         "help": "Open findings from each security platform (SonarQube, "
                 "DefectDojo, Dependency-Track), worst severity first: title, "
-                "severity, component, file and line.",
-        "args": {"connection": {"help": "platform connection id or name; all when left out"},
+                "severity, component, file and line. With the Configuration "
+                "area it also lists EnvMap's own repository hygiene check — "
+                "plaintext secrets and GitHub Actions not pinned to a commit "
+                "in the GitOps repositories, as file, line, key and rule "
+                "(never the value); `seal_in` is the values file to seal it in.",
+        "args": {"connection": {"help": "platform connection id or name, or "
+                                        "'repository hygiene'; all when left out"},
                  "severity": {"help": "critical | high | medium | low | info"},
                  "search": {"help": "text in the title"},
                  "limit": {"help": "how many per platform, 1 to 100 (default 25)"}},
         "run": _security_findings,
+    },
+    "pipeline_log": {
+        "label": "Read why a pipeline fails",
+        "needs": ["pipelines"], "changes": False,
+        "help": "One pipeline's last run: its stages and their status, the first "
+                "stage and step that failed, and the end of its log (the failed "
+                "job's, when one failed). The pipelines tool lists the names.",
+        "args": {"pipeline": {"required": True, "help": "the pipeline's name, or lane/name as the pipeline hall shows it"},
+                 "connection": {"help": "CI connection id or name; needed only when two have a pipeline of that name"},
+                 "lines": {"help": "how many log lines from the end, 1 to 200 (default 60)"}},
+        "run": _pipeline_log,
     },
     "gitops_sync": {
         "label": "Sync a GitOps application",

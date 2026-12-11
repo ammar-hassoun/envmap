@@ -29,6 +29,7 @@ ACROSS HYPERVISORS
 from __future__ import annotations
 
 import base64
+import datetime
 import gzip
 import hashlib
 import math
@@ -59,6 +60,51 @@ PVE_COPY = ("cores", "sockets", "cpu", "memory", "balloon", "shares", "numa", "v
             "ipconfig2", "ipconfig3", "audio0", "spice_enhancements")
 # not copied: cipassword (Proxmox shows it as asterisks), affinity and
 # hugepages (they name what one host has), hookscript and args (host files)
+#
+# Proxmox lets only root@pam itself set these: an API token, root's own
+# included, is refused with "only root can set 'vmgenid' config"
+# (qemu-server's check_vm_modify_config_perm: a key in none of its lists is
+# root's; a serial port is a HWType matter only as a socket). Every Proxmox
+# VM carries a vmgenid, so every move between two Proxmox clusters stopped at
+# its first step (M020a, 10 December 2026). Without root they are left out:
+# Proxmox gives the new VM a vmgenid of its own.
+PVE_ROOT_ONLY = ("vmgenid", "spice_enhancements")
+
+
+def pve_root(conn: dict) -> bool:
+    """True when EnvMap signs in to this Proxmox as root@pam itself, with its
+    password: the one sign-in Proxmox lets set every key."""
+    return str((conn or {}).get("username") or "").strip() == "root@pam"
+
+
+def pve_left_out(cfg: dict, root: bool) -> list[str]:
+    """The keys of a Proxmox VM's configuration a sign-in that is not root@pam
+    cannot copy, in PVE_COPY's order."""
+    if root:
+        return []
+    return [k for k in PVE_COPY if k in (cfg or {})
+            and (k in PVE_ROOT_ONLY or (k.startswith("serial") and str(cfg[k]).strip() != "socket"))]
+
+
+def pve_left_out_note(cfg: dict, root: bool, user: str) -> str:
+    """What a move to Proxmox leaves out for want of root@pam, in words."""
+    left = pve_left_out(cfg, root)
+    if not left:
+        return ""
+    what = []
+    if "vmgenid" in left:
+        what.append("its VM generation ID (Proxmox gives the new VM its own; Windows reads a new one as a "
+                    "sign the VM was copied, and a domain controller then takes a new RID pool and copies "
+                    "SYSVOL again)")
+    if "spice_enhancements" in left:
+        what.append(f"its SPICE settings ({cfg['spice_enhancements']})")
+    ser = [k for k in left if k.startswith("serial")]
+    if ser:
+        what.append("its serial port" + ("s " if len(ser) > 1 else " ") + ", ".join(f"{k} ({cfg[k]})" for k in ser)
+                    + ", which use a device of the old host")
+    return (f"Proxmox lets only root@pam, signed in with its password, set {', '.join(left)}; EnvMap signs in to "
+            f"the target as {user or 'another user'}, so the new VM is made without "
+            + "; ".join(what) + ". Set them on the new VM as root@pam once it has moved, if they matter")
 DISK_OPTS = ("iothread", "discard", "ssd", "cache", "aio", "backup", "replicate",
              "serial", "wwn", "ro", "shared", "snapshot", "detect_zeroes", "queues",
              "product", "vendor", "rotational")
@@ -91,9 +137,142 @@ def sh_quote(s: str) -> str:
     return "'" + str(s).replace("'", "'\\''") + "'"
 
 
+# the transfer card on Proxmox (add_card, remove_card)
+CARD_NAMES = 3          # free netN names a hot-add tries
+CARD_TRIES = 4          # times a removal Proxmox gave up on is asked for
+CARD_WAIT = 5.0         # seconds between them, on top of Proxmox's own wait
+
 # ── Proxmox ────────────────────────────────────────────────────
+# A Proxmox guest with SELinux (RHEL, Alma, Rocky, Fedora) confines what its
+# QEMU guest agent runs (virt_qemu_ga_t): it may not read /usr/sbin/ip nor run
+# a program under /usr/local, so every answer of the check was wrong and no move
+# could start. The boolean virt_qemu_ga_run_unconfined alone changes nothing
+# for guest-exec: it lets the agent run unconfined only the programs in
+# /etc/qemu-ga/fsfreeze-hook.d (labelled virt_qemu_ga_unconfined_exec_t), and
+# the agent may not write there itself. Measured on AlmaLinux 10.2,
+# selinux-policy 42.1.18, 9 December 2026: the advice EnvMap gave until then
+# (the boolean) left the agent confined. So a person puts this small program
+# there, once, as root; EnvMap then runs every guest command through it. A
+# backup's file-system freeze calls it with "freeze" or "thaw", and it does
+# nothing then.
+#
+# CentOS 7's policy (selinux-policy-targeted 3.13.1-268) has no such boolean:
+# setsebool answered "Could not change active booleans: Invalid boolean" at
+# the step's first command, and the program in the folder then ran
+# unconfined without it (virt_qemu_ga_unconfined_t, measured 10 December
+# 2026, M025g). So the boolean is set only where the policy has it.
+QGA_HELPER = "/etc/qemu-ga/fsfreeze-hook.d/envmap-move"
+QGA_BOOL = "virt_qemu_ga_run_unconfined"
+QGA_STEP = (f"if getsebool {QGA_BOOL} >/dev/null 2>&1; then setsebool {QGA_BOOL} on; fi; "
+            "printf '#!/bin/sh\\ncase \"$1\" in freeze|thaw) exit 0;; esac\\nexec /bin/sh \"$@\"\\n' "
+            f"> {QGA_HELPER}; chmod 700 {QGA_HELPER}")
+QGA_UNDO = f"rm -f {QGA_HELPER}; if getsebool {QGA_BOOL} >/dev/null 2>&1; then setsebool {QGA_BOOL} off; fi"
+
+
+# What a VM's own settings say it runs, when that is not Linux (F44). A person
+# chose it when the VM was made, so it is a statement, not a measurement; only
+# these names decide anything: a running move is made inside a Linux system.
+ESXI_NOT_LINUX = (("win", "Windows"), ("solaris", "Solaris"), ("freebsd", "FreeBSD"), ("darwin", "macOS"),
+                  ("vmkernel", "VMware ESXi"), ("netware", "NetWare"), ("os2", "OS/2"), ("ecomstation", "eComStation"),
+                  ("dos", "MS-DOS"), ("openserver", "SCO OpenServer"), ("unixware", "UnixWare"))
+PVE_NOT_LINUX = (("win", "Windows"), ("w2k", "Windows"), ("wxp", "Windows"), ("wvista", "Windows"),
+                 ("solaris", "Solaris"))
+
+
+# A system from Proxmox on ESXi, by the type its VM settings name (ostype).
+# ESXi has no VirtIO devices, so the new VM gets devices the system drives
+# with its own drivers. Linux carries VMware's paravirtual SCSI and VMXNET3
+# drivers; Windows carries neither (they come with VMware Tools), so a
+# Windows gets SATA (its storahci driver; Windows XP and 2003 have none and
+# get IDE) and an E1000e card (an E1000 before Windows 8 and Server 2012).
+# The guest type is VMware's: ESXi 6.7 knows every one of these.
+PVE_ESXI_GUEST = {"win11": "windows2019srv_64Guest", "win10": "windows2019srv_64Guest",
+                  "win8": "windows8Server64Guest", "win7": "windows7Server64Guest",
+                  "w2k8": "winLonghorn64Guest", "wvista": "winLonghorn64Guest", "w2k3": "winNetEnterprise64Guest",
+                  "wxp": "winXPPro64Guest", "w2k": "win2000ServGuest", "solaris": "solaris11_64Guest",
+                  "other": "otherGuest64"}
+WIN_OLD = ("win7", "w2k8", "wvista", "w2k3", "wxp", "w2k")
+WIN_NO_AHCI = ("w2k3", "wxp", "w2k")
+IDE_PLACES = [(0, 0), (0, 1), (1, 0), (1, 1)]
+
+
+def esxi_from_pve(src: dict) -> dict:
+    """What a Proxmox VM becomes on ESXi: {"guest", "disk": pvscsi | sata | ide,
+    "nic": the card's ESXi type, "places": [(bus, unit)] per disk}.
+
+    A Linux system's disks go on VMware's paravirtual SCSI unless the move
+    chose otherwise (`src["disk_bus"]`, F115): a powered-off system whose
+    start-up image nobody could read goes on the controller its old machine
+    had, whose driver that image carries (pve_safe_bus)."""
+    os_ = str((src.get("config") or {}).get("ostype") or "").lower()
+    guest = PVE_ESXI_GUEST.get(os_, "otherLinux64Guest")
+    n = len(src.get("disks") or [])
+    if not_linux(src) != "Windows":
+        bus = src.get("disk_bus") or "pvscsi"
+        if bus == "ide":
+            if n > len(IDE_PLACES):
+                raise VirtError(f"{n} disks: ESXi's IDE holds 4. Choose SATA for its disks")
+            return {"guest": guest, "disk": "ide", "nic": "VirtualVmxnet3", "places": IDE_PLACES[:n]}
+        if bus == "sata":
+            if n > 29:
+                raise VirtError("more disks than one SATA controller holds (29 beside its CD)")
+            return {"guest": guest, "disk": "sata", "nic": "VirtualVmxnet3", "places": [(0, i) for i in range(n)]}
+        units = [u for u in range(16) if u != 7]
+        if n > len(units):
+            raise VirtError("more disks than one controller holds")
+        return {"guest": guest, "disk": "pvscsi", "nic": "VirtualVmxnet3", "places": [(0, units[i]) for i in range(n)]}
+    nic = "VirtualE1000" if os_ in WIN_OLD else "VirtualE1000e"
+    if os_ in WIN_NO_AHCI:
+        if n > len(IDE_PLACES):
+            raise VirtError(f"{n} disks: Windows XP and Server 2003 start on IDE on ESXi, which holds 4. "
+                            "Move the data disks' contents to fewer disks, or move it running nowhere: shut it down and "
+                            "detach the extra disks for this move, then attach copies of them on the new host")
+        return {"guest": guest, "disk": "ide", "nic": nic, "places": IDE_PLACES[:n]}
+    if n > 29:
+        raise VirtError("more disks than one SATA controller holds (29 beside its CD)")
+    return {"guest": guest, "disk": "sata", "nic": nic, "places": [(0, i) for i in range(n)]}
+
+
+def pve_safe_bus(facts: dict) -> str:
+    """The ESXi controller for a Linux VM that leaves Proxmox powered off and
+    whose start-up image could not be read: the kind its old machine had for
+    its CD, whose driver an image built there carries (dracut keeps the
+    drivers loaded at the time, initramfs-tools most of them). A q35 machine
+    has an AHCI controller (ahci), the default i440fx an IDE one (ata_piix);
+    ESXi has both. VMware's paravirtual SCSI is faster, and a system started
+    on SATA or IDE can be given it afterwards (F115)."""
+    cfg = facts.get("config") or {}
+    keys = [k for k in cfg if re.fullmatch(r"(ide|sata|scsi|virtio)\d+", k)]
+    if "q35" in str(cfg.get("machine") or "") or any(k.startswith("sata") for k in keys):
+        return "sata"
+    return "ide" if len(facts.get("disks") or []) <= len(IDE_PLACES) else "sata"
+
+
+def not_linux(facts: dict) -> str:
+    """The system's name when the VM's settings say it is not Linux, else "".
+    ESXi: the guest OS id (windows2022srvNext_64Guest, freebsd13_64Guest…);
+    Proxmox: the OS type (win11, w2k8, solaris…). "other" says nothing."""
+    if facts.get("flavor") == "esxi":
+        said, table = str(facts.get("guest_id") or "").lower(), ESXI_NOT_LINUX
+    else:
+        said, table = str((facts.get("config") or {}).get("ostype") or "").lower(), PVE_NOT_LINUX
+    return next((name for start, name in table if said.startswith(start)), "")
+
+
+# Proxmox pings the guest agent before it passes a command on, and answers
+# this when the ping is not answered in time: the command was never sent.
+AGENT_GONE = "QEMU guest agent is not running"
+
+
 class Pve:
     flavor = "proxmox"
+    via = ""            # QGA_HELPER once guest commands run through it (unconfine)
+    # the receiver CD's drive and image while the new VM is a receiver (vmmove._sides)
+    cd = ""
+    iso = ""
+    # seconds a guest command waits out an agent that does not answer (_agent);
+    # 0 while a frozen guest is being watched for, where silence is the answer
+    patience = 0.0
 
     def __init__(self, conn: dict, node: str, vmid=None):
         self.conn, self.node = conn, P.node_ok(node)
@@ -113,7 +292,8 @@ class Pve:
             return
         t0 = time.time()
         while time.time() - t0 < limit:
-            st = self.api("GET", f"/nodes/{self.node}/tasks/{urllib.parse.quote(upid, safe='')}/status") or {}
+            st = self.api("GET", f"/nodes/{P.upid_node(upid, self.node)}/tasks/"
+                                 f"{urllib.parse.quote(upid, safe='')}/status") or {}
             if st.get("status") == "stopped":
                 if st.get("exitstatus") != "OK":
                     raise VirtError(f"Proxmox: {st.get('exitstatus') or 'the task failed'}")
@@ -153,8 +333,10 @@ class Pve:
             elif NET_KEY.match(k):
                 o = P._opts(v)
                 model = next((m for m in PVE_MODELS if m in o), "")
+                up = str(o.get("link_down", "0")) != "1"        # Proxmox has one state per card (F137)
                 nics.append({"key": k, "mac": (o.get(model) or "").lower(), "model": model,
                              "network": o.get("bridge", ""), "vlan": o.get("tag", ""),
+                             "connected": up, "at_start": up,
                              "opts": {x: o[x] for x in NIC_OPTS if x in o}})
             elif re.match(r"^(hostpci|usb|parallel)\d+$", k):
                 why.append(f"{k} ({v[:60]}) is a device of this host that cannot move with it")
@@ -162,7 +344,8 @@ class Pve:
         if cfg.get("template"):
             why.append("this is a template, not a running VM")
             off.append("this is a template, not a VM")
-        if cfg.get("lock"):
+        if cfg.get("lock") and cfg.get("lock") != "suspended":
+            # "suspended" is not a task to wait for: the VM is hibernated (its power, below)
             why.append(f"Proxmox has the VM locked ({cfg['lock']}): wait for that to finish")
             off.append(why[-1])
         if "tpmstate0" in cfg:
@@ -172,31 +355,143 @@ class Pve:
         if "network" not in hot and cfg.get("hotplug") != "1":
             why.append("network hot-plug is off for this VM (Options → Hotplug), so a transfer card cannot be added while it runs")
         sockets, cores = int(cfg.get("sockets") or 1), int(cfg.get("cores") or 1)
+        power, qmp = st.get("status", ""), str(st.get("qmpstatus") or "")
+        if power == "running" and qmp not in ("", "running"):
+            # Proxmox says "running" whenever QEMU is up: paused, suspended to
+            # memory, stopped on a disk error. qmpstatus is QEMU's own state. A
+            # paused VM on a real node was taken for a running one, and the
+            # check, asking its stopped guest agent, said to install one (F113,
+            # 10 December 2026)
+            power = qmp
+        elif power == "stopped" and cfg.get("lock") == "suspended":
+            power = "suspended to disk"          # hibernated: its memory is in a state file, a start resumes it
         return {"flavor": "proxmox", "name": cfg.get("name") or f"vm-{self.vmid}",
-                "power": st.get("status", ""), "agent_on": str(cfg.get("agent", "0")).split(",")[0] in ("1", "enabled=1"),
+                "power": power, "agent_on": str(cfg.get("agent", "0")).split(",")[0] in ("1", "enabled=1"),
                 "cpus": int(cfg.get("vcpus") or sockets * cores), "sockets": sockets, "cores": cores,
                 "memory_mb": pveops.mem_mb(cfg.get("memory"), 512),
                 "firmware": "efi" if cfg.get("bios") == "ovmf" else "bios",
+                # Proxmox's word for Secure Boot on: the EFI store made with the
+                # standard keys in it (F121)
+                # the SMBIOS UUID the guest reads (F123)
+                "uuid": uuid_ok(P._opts(cfg.get("smbios1", "")).get("uuid", "")),
+                "secure_boot": cfg.get("bios") == "ovmf"
+                and str(P._opts(cfg.get("efidisk0", "")).get("pre-enrolled-keys", "0")) == "1",
                 "disks": disks, "cdroms": cds, "nics": nics, "blockers": why,
                 "blockers_off": off, "notes_off": off_notes, "config": cfg}
 
     # into the guest: the QEMU guest agent
+    def _agent(self, method: str, path: str, data: dict | None = None,
+               params: dict | None = None, timeout: float | None = None):
+        """A call to the guest agent, made again while `patience` lasts when
+        Proxmox says AGENT_GONE. qemu-ga does one thing at a time, and a file
+        write it is in waits for the guest's disk: under a busy disk it left
+        Proxmox's ping unanswered for 10 to 37 s (10 December 2026, a nested
+        Proxmox while another VM installed), and a move stopped at its first
+        step. Nothing was sent then, so asking again cannot run anything twice;
+        any other refusal is raised at once."""
+        end = time.time() + self.patience
+        while True:
+            try:
+                return self.api(method, path, data, params, timeout)
+            except VirtError as e:
+                if AGENT_GONE not in str(e) or time.time() >= end:
+                    raise
+            time.sleep(min(2.0, max(0.1, end - time.time())))
+
     def agent_ok(self) -> bool:
         try:
-            self.api("POST", f"{self.base}/agent/ping", timeout=8)
+            self._agent("POST", f"{self.base}/agent/ping", timeout=8)
             return True
         except VirtError:
             return False
 
+    STAND_IN = "envmove-standin"
+
+    def stand_in(self) -> dict | None:
+        """{"engine": "running" | "ended"} when what answers as the guest
+        agent is the engine's stand-in, in a system that has no agent
+        (envmove/qgastand.go: a ping, what it is, and the engine's log, and
+        nothing else); None for a real agent or none."""
+        try:
+            r = self._agent("GET", f"{self.base}/agent/info", timeout=10) or {}
+        except VirtError:
+            return None
+        r = r.get("result", r) if isinstance(r, dict) else {}
+        if str(r.get("version", "")) != self.STAND_IN:
+            return None
+        return {"engine": str(r.get("envmove-engine", ""))}
+
+    def guest_kernel(self) -> str:
+        """The guest's kernel release as its agent says it (guest-get-osinfo),
+        "" when it says none. Talos's agent gives only the kernel, the
+        machine and nothing of the system (6.18.65-talos, measured 11 December
+        2026), so the kernel is what tells it (F122)."""
+        try:
+            r = self._agent("GET", f"{self.base}/agent/get-osinfo", timeout=10) or {}
+        except VirtError:
+            return ""
+        r = r.get("result", r) if isinstance(r, dict) else {}
+        return str(r.get("kernel-release", "") if isinstance(r, dict) else "").strip()
+
+    def no_shell(self) -> bool:
+        """True when the guest agent answers but the system has no /bin/sh for
+        it to start (Talos, F122). Asked only after a command failed. The
+        agent's own refusal says so ("Failed to execute child process “/bin/sh”
+        (No such file or directory)"), but Proxmox VE 9's API cannot pass on
+        words with those quotes and answers "Broken pipe" instead (measured on
+        a real node, 11 December 2026). The agent's file read says it plainly:
+        "failed to open file '/bin/sh' (mode: 'r'): No such file or directory"."""
+        try:
+            self._agent("GET", f"{self.base}/agent/file-read", params={"file": "/bin/sh"}, timeout=30)
+        except VirtError as e:
+            return "No such file or directory" in str(e)
+        return False
+
+    # F126 (Debian 12 installed without D-Bus, a real Proxmox node, 11 December
+    # 2026): Proxmox's shutdown reached the guest agent, which ran its
+    # "shutdown -h -P +0", and that answered "Failed to connect to bus" and did
+    # nothing; the power button is systemd-logind's, which does not run
+    # without D-Bus either. The VM ran on, and "Shut it down, then move it
+    # powered off" ended in "did not shut down". `systemctl poweroff` asks
+    # systemd itself, over its own socket, and shut it down cleanly at once.
+    ASK_INSIDE_AFTER = 45       # seconds Proxmox's own request is given first
+
+    def poweroff_inside(self) -> bool:
+        """Ask the system itself to power off cleanly, through its guest agent:
+        for a guest that left Proxmox's shutdown unanswered (F126). True when
+        the agent took the command; the caller still waits until it is off."""
+        try:
+            self._agent("POST", f"{self.base}/agent/exec", {"command": ["systemctl", "poweroff"]}, timeout=30)
+            return True
+        except VirtError:
+            return False
+
+    def agent_read(self, path: str) -> str:
+        """A file of the guest's, through the agent's own read (the stand-in
+        opens only the engine's log)."""
+        r = self._agent("GET", f"{self.base}/agent/file-read", params={"file": path}, timeout=30) or {}
+        return str(r.get("content", "")) if isinstance(r, dict) else ""
+
+    # A GUEST'S SCRIPT IS ON NO COMMAND LINE. It was `sh -c <script>`, and a
+    # process's arguments are readable by every user of the guest in
+    # /proc/<pid>/cmdline -- the move's start carries its boot and verdict
+    # tokens, and with the boot token anybody on the guest could hand the new
+    # VM a kernel of their own before the engine did (SEC-41, 6 December 2026).
+    # The script goes in on standard input instead, and this fixed line keeps
+    # it in a file only root can read while it runs; a command in the script
+    # that reads its input finds it at its end, as it did under `sh -c`.
+    STDIN_RUN = 'umask 077; f=$(mktemp) || exit 125; cat > "$f"; sh "$f"; rc=$?; rm -f "$f"; exit $rc'
+
     def exec(self, script: str, timeout: float = 300) -> tuple[int, str]:
-        r = self.api("POST", f"{self.base}/agent/exec",
-                     {"command": ["/bin/sh", "-c", script]}, timeout=30) or {}
+        r = self._agent("POST", f"{self.base}/agent/exec",
+                     {"command": [self.via or "/bin/sh", "-c", self.STDIN_RUN], "input-data": script},
+                     timeout=30) or {}
         pid = r.get("pid")
         if pid is None:
             raise VirtError("the guest agent did not start the command")
         t0 = time.time()
         while time.time() - t0 < timeout:
-            st = self.api("GET", f"{self.base}/agent/exec-status", params={"pid": pid}, timeout=20) or {}
+            st = self._agent("GET", f"{self.base}/agent/exec-status", params={"pid": pid}, timeout=20) or {}
             if st.get("exited"):
                 out = (st.get("out-data") or "") + (st.get("err-data") or "")
                 if st.get("signal"):                  # killed: never a success
@@ -205,11 +500,25 @@ class Pve:
             time.sleep(0.7)
         raise VirtError("the guest command did not finish in time")
 
+    def unconfine(self) -> bool:
+        """True once guest commands run outside the agent's SELinux domain,
+        through QGA_HELPER; False, and nothing changed, when that program is
+        not there or the boolean is off."""
+        was, self.via = self.via, QGA_HELPER
+        try:
+            code, out = self.exec("id -Z", 30)
+        except VirtError:
+            code, out = 1, ""
+        if code == 0 and ":virt_qemu_ga_t:" not in out and out.strip():
+            return True
+        self.via = was
+        return False
+
     def put(self, path: str, data: bytes) -> None:
         # pieces of an earlier, broken copy would be joined into this one
         self.exec(f"rm -f {path}.part*", 60)
         for i in range(0, len(data), CHUNK):
-            self.api("POST", f"{self.base}/agent/file-write",
+            self._agent("POST", f"{self.base}/agent/file-write",
                      {"file": f"{path}.part{i // CHUNK:05d}",
                       "content": base64.b64encode(data[i:i + CHUNK]).decode(), "encode": 0}, timeout=60)
         code, out = self.exec(f"cat {path}.part* > {path} && rm -f {path}.part*", 120)
@@ -218,26 +527,77 @@ class Pve:
 
     # the transfer card on a running source
     def add_card(self, mac: str, network: str, vlan: str = "", model: str = "virtio") -> str:
+        """The card is hot-plugged under the highest free netN. A name the VM's
+        configuration no longer has can still be taken inside QEMU: Proxmox
+        drops a card's network end only when its own removal completes, and a
+        removal it retried after the guest let go late leaves that end until
+        the VM stops (seen 9 December 2026: "netdev_add failed - Duplicate ID
+        'net31'"). So a hot-add that does not take is taken back and the next
+        free name is tried.
+
+        A name is free only if the VM has it nowhere: not as it will be, not
+        as it runs, not pending. A removal Proxmox gave up on stays pending
+        with the card still in the running configuration; the view as it
+        will be does not show it, so that name was taken again, the hot-add
+        failed on QEMU's leftover network end, and the card that still stood
+        in the running configuration was read as the new one (M018e, 10
+        December 2026). So the card counts as added only when the running
+        configuration holds it with this card's own address."""
         cfg = self.config()
-        key = next(f"net{i}" for i in range(31, 0, -1) if f"net{i}" not in cfg)
-        val = f"{model}={mac_ok(mac).upper()},bridge={P.id_ok(network, 'bridge')}"
+        cur = self.api("GET", f"{self.base}/config", params={"current": 1}) or {}
+        pend = {str(p.get("key")) for p in (self.api("GET", f"{self.base}/pending") or [])}
+        mac = mac_ok(mac).upper()
+        val = f"{model}={mac},bridge={P.id_ok(network, 'bridge')}"
         if str(vlan or "").strip():
             val += f",tag={int(vlan)}"
-        self.wait(self.api("POST", f"{self.base}/config", {key: val}))
-        now = self.api("GET", f"{self.base}/config", params={"current": 1}) or {}
-        if key not in now:
+        why = ""
+        free = [k for k in (f"net{i}" for i in range(31, 0, -1)) if k not in cfg and k not in cur and k not in pend]
+        for key in free[:CARD_NAMES]:
+            try:
+                self.wait(self.api("POST", f"{self.base}/config", {key: val}))
+            except VirtError as e:
+                why = str(e)
+            now = self.api("GET", f"{self.base}/config", params={"current": 1}) or {}
+            if mac in str(now.get(key, "")).upper():
+                return key
             # left pending (not hot-plugged): take it back rather than leave a
             # change waiting for the VM's next start
             try:
                 self.api("POST", f"{self.base}/config", {"revert": key})
             except VirtError:
                 pass
-            raise VirtError("Proxmox could not add the transfer card while the VM runs (hot-plug)")
-        return key
+        raise VirtError("Proxmox could not add the transfer card while the VM runs (hot-plug)"
+                        + (f": {why}" if why else ""))
 
-    def remove_card(self, key: str) -> None:
-        if NET_KEY.match(key or ""):
-            self.wait(self.api("POST", f"{self.base}/config", {"delete": key}))
+    def remove_card(self, key: str) -> str | None:
+        """Proxmox waits about five seconds for the guest to let go of a card,
+        then gives up and keeps the removal pending ("still busy in guest?").
+        A system that let go later is asked again: what Proxmox has pending
+        and what the running VM still has are read, never its words. A card
+        still there after CARD_TRIES is left pending: it goes when the VM
+        next stops."""
+        if not NET_KEY.match(key or ""):
+            return None
+        why = ""
+        for n in range(1, CARD_TRIES + 1):
+            try:
+                self.wait(self.api("POST", f"{self.base}/config", {"delete": key}))
+            except VirtError as e:
+                why = str(e)
+            now = self.api("GET", f"{self.base}/config", params={"current": 1}) or {}
+            if key not in now:
+                if n == 1:
+                    return None
+                return (f"the transfer card {key} removed on request {n} of {CARD_TRIES}: the system let go of it after "
+                        f"Proxmox had stopped waiting; Proxmox may keep the card's network end in the running VM "
+                        f"until it next stops, and a card added before then takes another name")
+            waiting = any(str(c.get("key")) == key and c.get("delete")
+                          for c in (self.api("GET", f"{self.base}/pending") or []))
+            if not waiting:
+                raise VirtError(why or f"Proxmox kept {key}")
+            time.sleep(CARD_WAIT)
+        raise VirtError(f"{why or 'Proxmox kept the card'}; asked {CARD_TRIES} times, the system did not let go "
+                        f"of {key}: Proxmox keeps its removal pending and takes it out when the VM next stops")
 
     def ha_managed(self) -> bool:
         for r in self.api("GET", "/cluster/ha/resources") or []:
@@ -256,13 +616,48 @@ class Pve:
         if upd:
             self.wait(self.api("POST", f"{self.base}/config", upd))
 
+    def cards_at_start(self, cards: list[dict]) -> str:
+        """F137: Proxmox has one state per card, which is also its state at
+        the next start. The new VM's card is as the system had it at the move;
+        where the old host would have connected it otherwise at a power-on,
+        that is said, and not decided here."""
+        return "; ".join(
+            f"{_card_word(c)} is {'connected' if c['connected'] else 'not connected'}, as it was when the system "
+            f"moved, and stays so at the VM's next start: on the old host it was set "
+            f"{'to' if c['at_start'] else 'not to'} connect at power-on, and Proxmox keeps one state per card. "
+            f"Change it in the new VM's Hardware → Network Device (Disconnect) if it should" for c in cards)
+
     def set(self, values: dict) -> None:
         self.wait(self.api("POST", f"{self.base}/config", values))
+
+    def started_at(self) -> float | None:
+        """When the VM was last started, in this machine's time, from the
+        node's uptime; None when it is not running or the node does not say."""
+        st = self.api("GET", f"{self.base}/status/current") or {}
+        up = st.get("uptime")
+        # 0 is a VM started less than a second ago, not a missing answer
+        if st.get("status") != "running" or not isinstance(up, (int, float)) or isinstance(up, bool) or up < 0:
+            return None
+        return time.time() - up
+
+    def restart_from_disk(self) -> None:
+        """Power off and on: the VM starts from its disk (its CD is out)."""
+        if self.status() == "running":
+            self.stop()
+        self.cd = ""        # no receiver any more: the system arrived, and its CD was taken out
+        self.start()
 
     def stop(self) -> None:
         self.wait(self.api("POST", f"{self.base}/status/stop"), 300)
 
     def start(self) -> None:
+        if self.cd:
+            # a receiver starts its CD first and its disk after it (receiver_boot):
+            # started without the CD it runs whatever its disks hold
+            v = str((self.api("GET", f"{self.base}/config") or {}).get(self.cd) or "")
+            if not self.iso or v.split(",")[0] != self.iso or "media=cdrom" not in v:
+                raise VirtError(f"{self.conn.get('name', 'Proxmox')}: the new VM's drive {self.cd} no longer holds "
+                                "the receiver's CD, so the VM was not started: it would start whatever its disks hold")
         self.wait(self.api("POST", f"{self.base}/status/start"), 300)
 
     def reset(self) -> None:
@@ -284,7 +679,10 @@ class Pve:
     def room(self) -> dict:
         n = self.api("GET", f"/nodes/{self.node}/status") or {}
         mem = n.get("memory") or {}
-        return {"free_mb": int((mem.get("free") or 0) / 1048576), "cpus": int((n.get("cpuinfo") or {}).get("cpus") or 0)}
+        # "free" is the kernel's MemFree, which page cache keeps near zero on a busy
+        # node; "available" (Proxmox 9.0 and later) is what a new VM can have
+        free = mem.get("available") if mem.get("available") is not None else mem.get("free")
+        return {"free_mb": int((free or 0) / 1048576), "cpus": int((n.get("cpuinfo") or {}).get("cpus") or 0)}
 
     def upload_iso(self, storage: str, name: str, data: bytes) -> str:
         url, headers = P.upload_target(self.conn, self.node, storage)
@@ -313,22 +711,139 @@ class Pve:
         return str(vmid)
 
 
+# The new VM has exactly the VM's memory, never more usable memory (9 December 2026, F31).
+# From 1 to 9 December a running VM from ESXi got 256 MB more, so that the
+# firmware's own block at the top of Proxmox's low memory lay above the
+# system's. But a running kernel cannot be told of memory it did not start
+# with, and it gives device addresses out of the windows of the machine it
+# started on, wherever nothing of its own lies: the extra memory is exactly
+# such a place. On a real host the arrived system put the SATA controller's
+# registers there, read memory as registers and crashed. What the system uses
+# and the new VM's firmware keeps for itself is taken out of use by the sender
+# before the freeze (snap.go, takeOutOfUse), or the move stops with nothing
+# frozen; and the receiver refuses a system whose device windows lie on its
+# memory (envmove/pciwin.go).
+#
+# One exception, and it adds no memory the system could take for free (F39,
+# 10 December 2026). OVMF on Proxmox's q35 machine keeps the top 64 MiB of the
+# memory below 4 GiB for its SMM code (0x7c000000-0x7fffffff on a 2 GiB VM,
+# measured on 1 and 10 December 2026, Proxmox VE 9.1 and 9.3; Proxmox gives
+# QEMU no size of its own). Outside SMM that block answers nothing, so no
+# running system can be given it. A system started on ESXi has memory up to
+# its size there, and its kernel's earliest allocations sit at that top: 255
+# pages it reserved at boot, which nothing can take out of use ("the page at
+# 0x7f6a9000 cannot be taken out of use here: ... input/output error", M006b3).
+# Its new VM gets exactly the block more, which puts the block above the
+# system's memory; the VM has no usable memory the system does not know of,
+# and the block lies in none of the device windows VMware declares (from
+# 0xc0000000; the receiver refuses a window that holds it all the same).
+# Proxmox keeps the VM's own size, pending, for its next start.
+PVE_OVMF_SMM_MB = 64
+# QEMU's q35 keeps all of a VM's memory below 4 GiB while it is less than
+# 2816 MiB (0xb0000000); from there on only the first 2 GiB.
+PVE_Q35_LOW_MB = 2816
+# QEMU's pc (i440fx), Proxmox's default machine: all of it below 4 GiB while
+# it is less than 3584 MiB (0xe0000000); from there on only the first 3 GiB
+# (gigabyte alignment, every pc machine since 1.7).
+PVE_PC_LOW_MB, PVE_PC_LOW_ABOVE_MB = 3584, 3072
+
+
+def pve_firmware_room(src: dict, machine: str = "q35") -> int | None:
+    """The MiB a running system's new Proxmox VM (UEFI) gets on top of its
+    memory so that OVMF's block lies above the system's memory below 4 GiB
+    (`lowtop_mb`, from the firmware map it started with); None when no size of
+    VM does that. `machine` is the new VM's (Proxmox's word; pc when blank).
+
+    The map is the one the system STARTED with, not its VM's: a system that
+    arrived on Proxmox from ESXi keeps ESXi's, with memory up to 2 GiB, and
+    moving it on to another Proxmox cluster met the new VM's OVMF block there
+    exactly as its first move did ("the page at 0x79e17000 cannot be taken
+    out of use here", M020a/b, 10 December 2026). A system started by
+    Proxmox's OVMF already has its memory below the block: no room."""
+    low = int(src.get("lowtop_mb") or 0)
+    if src.get("firmware") != "efi" or not low:
+        return 0
+    q35 = "q35" in (machine or "")
+    split, above = (PVE_Q35_LOW_MB, 2048) if q35 else (PVE_PC_LOW_MB, PVE_PC_LOW_ABOVE_MB)
+    mem = int(src["memory_mb"])
+    below = mem if mem < split else above
+    room = max(0, low - (below - PVE_OVMF_SMM_MB))
+    if room and mem + room >= split:
+        return None
+    return room
+
+
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def uuid_ok(u) -> str:
+    """A UUID in its plain lower-case form, or "" (none, or all zeros/ones)."""
+    u = str(u or "").strip().lower()
+    return u if UUID_RE.match(u) and u.replace("-", "").strip("0") and u.replace("-", "").strip("f") else ""
+
+
+def vmware_uuid(u: str) -> str:
+    """The other side of VMware's BIOS UUID: vSphere stores and prints it with
+    its first three groups big-endian, the guest reads them little-endian
+    (measured on the test hosts, 11 December 2026: config.uuid
+    564db4e0-ad6b-e113-9bd4-8061e22b2d39 is e0b44d56-6bad-13e1-9bd4-8061e22b2d39
+    in /sys/class/dmi/id/product_uuid; the chain joins nodes the same way).
+    The same swap both ways. Proxmox's smbios1 UUID is what the guest reads."""
+    u = uuid_ok(u)
+    if not u:
+        return ""
+    a, b, c, rest = u.split("-", 3)
+    sw = lambda h: "".join(reversed([h[i:i + 2] for i in range(0, len(h), 2)]))   # noqa: E731
+    return f"{sw(a)}-{sw(b)}-{sw(c)}-{rest}"
+
+
+def pve_smbios(old: str, uuid: str) -> str:
+    """Proxmox's smbios1 with this UUID, the rest of it as it was."""
+    parts = [p for p in str(old or "").split(",") if p and not p.startswith("uuid=")]
+    return ",".join([f"uuid={uuid}", *parts])
+
+
+def receiver_boot(cd: str, after: str, disks: list[str]) -> str:
+    """The receiver's start order on Proxmox: its CD, then what the VM starts
+    from once the system has arrived.
+
+    A restart from inside the arrived system (a kernel update, Windows'
+    updates) is a reset, and a reset keeps the order the VM was started with:
+    Proxmox applies a changed order only at the next power-on. With the CD
+    alone in it, the firmware found nothing to start once the CD was out, and
+    the system was gone until somebody powered the VM off and on (F56, a real
+    Proxmox VE 9 host, 10 December 2026). The disk after the CD is safe while
+    the VM is a receiver: Proxmox refuses to start a VM whose CD image is
+    missing, a reset of a running receiver reads the image it holds open, and
+    `Pve.start` refuses a receiver whose drive no longer holds its CD."""
+    keys = [k for k in after[len("order="):].split(";") if k] if after.startswith("order=") else list(disks)
+    return "order=" + ";".join([cd] + [k for k in keys if k != cd])
+
+
 def pve_spec(src: dict, dst_flavor_from: str, *, name: str, storage: str, nets: list[dict],
-             transfer: dict | None, iso: str | None) -> tuple[dict, dict]:
+             transfer: dict | None, iso: str | None, root: bool = False) -> tuple[dict, dict]:
     """The new VM's Proxmox configuration, and where its CD and transfer card
     went ({"cd": key, "transfer": key, "boot": the order to restore}).
 
     With `iso` None the VM gets no receiver CD and no transfer card: the new
-    VM of a powered-off move, which EnvMap never starts (coldside)."""
+    VM of a powered-off move, which EnvMap never starts (coldside). `root`:
+    EnvMap signs in to the target as root@pam (pve_root); otherwise what only
+    root may set is left out (pve_left_out)."""
     spec: dict = {"name": name}
     disks = src["disks"]
+    room = 0                                 # MiB added for the firmware (pve_firmware_room)
     if dst_flavor_from == "proxmox":
         cfg = src["config"]
+        left = set(pve_left_out(cfg, root))
         for k in PVE_COPY:
-            if k in cfg:
+            if k in cfg and k not in left:
                 spec[k] = cfg[k]
         if cfg.get("description"):
             spec["description"] = cfg["description"]
+        if uuid_ok(src.get("uuid")):
+            # the UUID the system reads, which a running one may have from an
+            # earlier VM than this one (F123)
+            spec["smbios1"] = pve_smbios(spec.get("smbios1", ""), uuid_ok(src["uuid"]))
         if cfg.get("bios") == "ovmf":
             ef = P._opts(cfg.get("efidisk0", ""))
             # Secure Boot off: the receiver CD's boot loader is not signed for it.
@@ -342,23 +857,42 @@ def pve_spec(src: dict, dst_flavor_from: str, *, name: str, storage: str, nets: 
             # finds the same settings when it next starts; other drives empty
             spec[c["key"]] = f"{storage}:cloudinit" if "cloudinit" in (c.get("volume") or "") \
                 else "none,media=cdrom"
-        cd = next(k for k in ("ide2", "ide0", "ide1", "ide3", "sata0", "sata1", "sata2", "sata3", "sata4", "sata5")
-                  if k not in spec and k not in cfg)
+        # F133: the receiver CD goes into a drive the VM already has (emptied
+        # above), so the new VM has no drive more than the VM the system
+        # started in. SeaBIOS keeps memory at the top for each drive it finds,
+        # and one drive more ended memory a page lower: the moving system's
+        # kernel held that page, and the move was refused before anything froze
+        # (FI2, 11 December 2026: two drives left behind by earlier moves, and
+        # the receiver's in a third). Only a VM with no drive of its own gets
+        # one, and it is taken out again on arrival (vmmove._arrived).
+        cd = next((c["key"] for c in src["cdroms"] if "cloudinit" not in (c.get("volume") or "")), None)
+        cd_added = cd is None
+        if cd is None:
+            cd = next(k for k in ("ide2", "ide0", "ide1", "ide3", "sata0", "sata1", "sata2", "sata3", "sata4", "sata5")
+                      if k not in spec and k not in cfg)
         for n, m in zip(src["nics"], nets):
-            spec[n["key"]] = _pve_nic(n["model"] or "virtio", n["mac"], m, n.get("opts"))
+            spec[n["key"]] = _pve_nic(n["model"] or "virtio", n["mac"], m, n.get("opts"), card_on(n, iso is not None))
         boot_after = cfg.get("boot") or "order=" + ";".join(d["key"] for d in disks)
+        # a running system the receiver must take as it is (pve_firmware_room)
+        room = (pve_firmware_room(src, str(cfg.get("machine") or "")) or 0) if iso is not None else 0
+        if room:
+            spec["memory"] = int(src["memory_mb"]) + room
     else:
         sockets = max(1, src["cpus"] // max(1, src["cores"]))
-        spec.update(cores=max(1, src["cores"]), sockets=sockets, memory=src["memory_mb"],
+        room = (pve_firmware_room(src) or 0) if iso is not None else 0
+        spec.update(cores=max(1, src["cores"]), sockets=sockets, memory=src["memory_mb"] + room,
                     ostype="l26", scsihw="virtio-scsi-single", machine="q35", cpu="host",
                     agent="1", balloon=0)
+        if uuid_ok(src.get("uuid")):
+            spec["smbios1"] = f"uuid={uuid_ok(src['uuid'])}"   # the system's own identity (F123)
         if src["firmware"] == "efi":
-            spec.update(bios="ovmf", efidisk0=f"{storage}:1,efitype=4m,pre-enrolled-keys=0")
+            keys = "1" if iso is None and src.get("secure_boot") else "0"
+            spec.update(bios="ovmf", efidisk0=f"{storage}:1,efitype=4m,pre-enrolled-keys={keys}")
         for i, d in enumerate(disks):
             spec[f"scsi{i}"] = _pve_disk(storage, {"bytes": d["bytes"], "opts": {"iothread": "1", "discard": "on"}})
         cd = "ide2"
         for i, (n, m) in enumerate(zip(src["nics"], nets)):
-            spec[f"net{i}"] = _pve_nic("virtio", n["mac"], m, {})
+            spec[f"net{i}"] = _pve_nic("virtio", n["mac"], m, {}, card_on(n, iso is not None))
         boot_after = "order=" + ";".join(f"scsi{i}" for i in range(len(disks)))
     if iso is None:
         spec["boot"] = boot_after
@@ -371,10 +905,16 @@ def pve_spec(src: dict, dst_flavor_from: str, *, name: str, storage: str, nets: 
     tkey = next(f"net{i}" for i in range(31, 0, -1) if f"net{i}" not in spec)
     spec[tkey] = _pve_nic("virtio", transfer["dst_mac"],
                           {"network": transfer["dst_net"], "vlan": transfer.get("dst_vlan", "")}, {})
-    spec["boot"] = f"order={cd}"
+    spec["boot"] = receiver_boot(cd, boot_after, [k for k, v in spec.items() if P.DISK_KEY.match(k)
+                                                  and not k.startswith(("efidisk", "tpmstate"))
+                                                  and "media=cdrom" not in str(v) and "cloudinit" not in str(v)])
     spec["onboot"] = 0                       # set as the source had it once the move is done
-    return spec, {"cd": cd, "transfer": tkey, "boot": boot_after,
-                  "onboot": (src.get("config") or {}).get("onboot", 0)}
+    after = {"cd": cd, "transfer": tkey, "boot": boot_after, "onboot": (src.get("config") or {}).get("onboot", 0)}
+    if dst_flavor_from == "proxmox" and cd_added:
+        after["cd_added"] = True             # taken out again, pending, on arrival (vmmove._arrived)
+    if room:
+        after["memory"] = src["memory_mb"]  # set back, pending, on arrival (vmmove._arrived)
+    return spec, after
 
 
 def _pve_disk(storage: str, d: dict) -> str:
@@ -384,7 +924,31 @@ def _pve_disk(storage: str, d: dict) -> str:
     return f"{P.id_ok(storage, 'storage')}:{size}{opts}"
 
 
-def _pve_nic(model: str, mac: str, m: dict, opts: dict | None) -> str:
+def _card_word(c: dict) -> str:
+    return f"card {c.get('mac') or c.get('key')}"
+
+
+def card_on(n: dict, running: bool) -> bool:
+    """Whether a card of the new VM is on its network: as the system has it
+    now (a running move), or as the VM's own setting has it at power-on (a
+    powered-off one). Found on 11 December 2026 (F137, GF71b): a move made
+    every card connect at power-on, so a card somebody had disconnected, to
+    keep the VM off that network, was connected again on the new host (the
+    second card of an AlmaLinux 8 VM, on a network of the estate). A card
+    nothing could be read about stays connected, as before."""
+    if running and n.get("connected") is not None:
+        return bool(n["connected"])
+    return n.get("at_start") is not False
+
+
+def card_differs(n: dict) -> bool:
+    """A running VM's card whose power-on setting is not its state now (a
+    card connected or disconnected by hand since the VM started): the new VM
+    is built with the state now, and the setting follows on arrival."""
+    return n.get("connected") is not None and bool(n["connected"]) != (n.get("at_start") is not False)
+
+
+def _pve_nic(model: str, mac: str, m: dict, opts: dict | None, on: bool = True) -> str:
     if model not in PVE_MODELS:
         model = "virtio"
     val = f"{model}={mac_ok(mac).upper()},bridge={P.id_ok(m['network'], 'bridge')}"
@@ -396,7 +960,7 @@ def _pve_nic(model: str, mac: str, m: dict, opts: dict | None) -> str:
     for k, v in (opts or {}).items():
         if k != "link_down":
             val += f",{k}={v}"
-    return val
+    return val + ("" if on else ",link_down=1")
 
 
 # ── ESXi ───────────────────────────────────────────────────────
@@ -454,6 +1018,15 @@ class Esxi:
         except VirtError:
             return ""
 
+    def nested(self) -> bool:
+        """Whether the VM shows its guest hardware virtualization (VT-x or
+        AMD-V): a running system that sees it keeps using the flags."""
+        try:
+            return str(self.es.props("VirtualMachine", self.moid, ["config.nestedHVEnabled"])
+                       .get("config.nestedHVEnabled") or "").lower() == "true"
+        except VirtError:
+            return False
+
     def cpu_caps(self) -> set:
         """The processor features this host offers its guests: the `cpuid.*`
         capabilities that are on."""
@@ -474,6 +1047,57 @@ class Esxi:
             return cpumask.current(self.es, self.moid) if self.moid else {}
         except VirtError:
             return {}
+
+    def tools_clock(self) -> dict:
+        """The VM's own values of the TOOLS_CLOCK settings, only those it has
+        (F63). A host that cannot be read raises: the values are put back
+        after the move, and a guess would change the VM."""
+        if not self.moid:
+            return {}
+        raw = self.es.raw("VirtualMachine", self.moid, ["config.extraConfig"])
+        out = {}
+        for el in list(raw.get("config.extraConfig") or []):
+            o = E.obj(el)
+            if str(o.get("key") or "") in TOOLS_CLOCK:
+                out[str(o["key"])] = str(o.get("value") or "")
+        return out
+
+    def _tools_clock_set(self, values: dict) -> None:
+        """Every TOOLS_CLOCK setting to its value in `values`; one that has
+        none there is taken away. One change, read back, not assumed."""
+        want = {k: str(values[k]) for k in TOOLS_CLOCK if str(values.get(k) or "")}
+        self._wait({"task": self.es.task('<ReconfigVM_Task xmlns="urn:vim25">'
+                                         + _moref(self.moid, "_this", "VirtualMachine") + "<spec>"
+                                         + "".join(f'<extraConfig><key>{k}</key><value xsi:type="xsd:string">'
+                                                   f'{_x(want.get(k, ""))}</value></extraConfig>' for k in TOOLS_CLOCK)
+                                         + "</spec></ReconfigVM_Task>")})
+        now = self.tools_clock()
+        if {k: _vmx_bool(v) for k, v in now.items()} != {k: _vmx_bool(v) for k, v in want.items()}:
+            raise VirtError("VMware Tools' clock settings read "
+                            + (", ".join(f"{k} = {v}" for k, v in sorted(now.items())) or "nothing")
+                            + " after they were set to "
+                            + (", ".join(f"{k} = {v}" for k, v in sorted(want.items())) or "nothing"))
+
+    def tools_clock_hold(self) -> str:
+        """Before a card is added to the running VM: VMware Tools set the
+        system's clock from the host at any device change while these are on
+        (F63). The VM's own values are written down by the caller first."""
+        self._tools_clock_set({k: "FALSE" for k in TOOLS_CLOCK})
+        return ("VMware Tools kept from setting the system's clock from the host while the move adds and takes away "
+                "devices (" + ", ".join(f"{k} = FALSE" for k in TOOLS_CLOCK) + ")")
+
+    def tools_clock_back(self, values: dict, whose: str = "the new VM") -> str:
+        """The move no longer changes devices on this VM: the TOOLS_CLOCK
+        settings go back to the VM's own (`values`, from its facts; an empty
+        one takes every setting away, as the VM had none)."""
+        values = values if isinstance(values, dict) else {}
+        self._tools_clock_set(values)
+        if any(values.get(k) for k in TOOLS_CLOCK):
+            return (f"VMware Tools' clock settings on {whose} are the VM's own again ("
+                    + ", ".join(f"{k} = {values[k]}" for k in TOOLS_CLOCK if values.get(k)) + ")")
+        return (f"VMware Tools may set the clock of {whose} from the host again, as before the move (at their start, "
+                "after a snapshot, at a device change): they were kept from it only while the move started them "
+                "and changed its devices, so the system kept its own time")
 
     def cpu_model(self) -> str:
         try:
@@ -500,6 +1124,10 @@ class Esxi:
             r = raw.get(n["key"]) or {}
             nics.append({"key": n["key"], "mac": (n.get("mac") or "").lower(),
                          "model": n["type"], "network": n.get("network", ""), "vlan": "",
+                         # F137: ESXi says every card of a VM that is not running is not
+                         # connected, so the state now counts only while it runs
+                         "connected": n.get("connected") if d.get("power") == "poweredOn" else None,
+                         "at_start": n.get("start_connected"),
                          "slot": E.num(E.dig(r, "slotInfo", "pciSlotNumber"))})
         for k, r in raw.items():
             t = r.get("_type", "") if isinstance(r, dict) else ""
@@ -519,9 +1147,13 @@ class Esxi:
                 "tools": d.get("tools", ""), "cpus": cpus,
                 "cores": d.get("cores_per_socket") or cpus, "sockets": cpus // max(1, d.get("cores_per_socket") or cpus),
                 "memory_mb": d.get("memory_mb") or 512, "firmware": d.get("firmware") or "bios",
+                "secure_boot": bool(d.get("secure_boot")) and d.get("firmware") == "efi",
+                "uuid": vmware_uuid(d.get("uuid", "")),     # what the guest reads (F123)
                 "guest_id": d.get("guest_id", ""), "hw_version": d.get("hw_version", ""),
                 "layout": self.layout(),
+                "nested": self.nested(),
                 "featmask": self.featmask(),
+                "tools_clock": self.tools_clock(),
                 "datastore": re.sub(r"^\[([^\]]+)\].*$", r"\1", d.get("vmx", "")),
                 "disks": disks, "cdroms": d["cdroms"], "nics": nics, "blockers": why,
                 "blockers_off": off, "notes_off": off_notes,
@@ -543,12 +1175,48 @@ class Esxi:
             self._gom = {"proc": p.get("processManager", ""), "file": p.get("fileManager", "")}
         return self._gom
 
+    HOST_LOG_MARK = " Guest: envmove: "
+
+    def host_log(self) -> list[str]:
+        """The engine's arrival lines from the VM's own log beside its files
+        (vmware.log, envmove/hostlog.go), read through the host's file service:
+        what the engine said on arrival when EnvMap has no sign-in in the guest
+        (a system that came from Proxmox, M022a, 10 December 2026). The last
+        256 KiB of the log; [] when the engine has written none yet."""
+        m = re.match(r"^\[([^\]]+)\] (.+)/[^/]+$", E.vm_detail(self.es, self.moid).get("vmx") or "")
+        if not m:
+            raise VirtError("the VM's folder on the host is not known")
+        url, headers = E.upload_target(self.es, m.group(1), m.group(2) + "/vmware.log")
+        try:
+            r = httpx.get(urlguard.check(url), headers={"Cookie": headers["Cookie"], "Range": "bytes=-262144"},
+                          verify=not self.conn.get("skip_tls"), timeout=30)
+        except httpx.HTTPError as e:
+            raise VirtError(f"the VM's log could not be read from the host: {e}") from None
+        if r.status_code not in (200, 206):
+            raise VirtError(f"the host's file service answered {r.status_code} for the VM's log")
+        out = []
+        for line in r.content.decode(errors="replace").splitlines():
+            i = line.find(self.HOST_LOG_MARK)
+            if i >= 0:
+                out.append(line[i + len(self.HOST_LOG_MARK):].strip())
+        return out
+
     def _auth(self) -> str:
         if not self.user:
             raise VirtError("the guest's own sign-in is needed to reach into an ESXi guest")
         return ('<auth xsi:type="NamePasswordAuthentication"><interactiveSession>false'
                 f"</interactiveSession><username>{_x(self.user)}</username>"
                 f"<password>{_x(self.password)}</password></auth>")
+
+    def tools_state(self) -> dict:
+        """{"running": the host sees VMware Tools running, "heartbeat": its
+        colour}; {} when the host could not be read."""
+        try:
+            p = self.es.props("VirtualMachine", self.moid, ["guest.toolsRunningStatus", "guestHeartbeatStatus"])
+        except VirtError:
+            return {}
+        return {"running": p.get("guest.toolsRunningStatus") == "guestToolsRunning",
+                "heartbeat": str(p.get("guestHeartbeatStatus") or "")}
 
     def agent_ok(self) -> bool:
         try:
@@ -575,7 +1243,8 @@ class Esxi:
             + _moref(g["file"], "_this", "GuestFileManager")
             + _moref(self.moid, "vm", "VirtualMachine") + self._auth()
             + f"<guestFilePath>{_x(path)}</guestFilePath>"
-            '<fileAttributes xsi:type="GuestPosixFileAttributes"/>'
+            # 0600: a script carries the move's tokens, and /tmp is everybody's (SEC-41)
+            '<fileAttributes xsi:type="GuestPosixFileAttributes"><permissions>384</permissions></fileAttributes>'
             f"<fileSize>{len(data)}</fileSize><overwrite>true</overwrite>"
             "</InitiateFileTransferToGuest>")
         r = httpx.put(urlguard.check(self._fixhost(url)), content=data, verify=not self.conn.get("skip_tls"), timeout=600)
@@ -668,6 +1337,23 @@ class Esxi:
         if info["state"] != "success":
             raise VirtError(f"ESXi: {info.get('error') or info['state']}")
 
+    def started_at(self) -> float | None:
+        """When the VM was last powered on, in the host's time
+        (runtime.bootTime); None when it is off or the host does not say."""
+        t = self.es.props("VirtualMachine", self.moid, ["runtime.bootTime"]).get("runtime.bootTime")
+        if not isinstance(t, str) or not t:
+            return None
+        try:
+            return datetime.datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+
+    def restart_from_disk(self) -> None:
+        """Power off and on: the VM starts from its disk (its CD is out)."""
+        if self.status() == "running":
+            self.stop()
+        self.start()
+
     def stop(self) -> None:
         self._wait(E.power(self.es, self.moid, "off"))
 
@@ -686,6 +1372,25 @@ class Esxi:
         finds it off the network."""
         for n in E.vm_detail(self.es, self.moid)["nics"]:
             self._wait(E.nic_set(self.es, self.moid, n["key"], connected=False))
+
+    def cards_at_start(self, cards: list[dict]) -> str:
+        """F137: the new VM was built with each card as the system had it at
+        the move; a card whose power-on setting on the old VM was otherwise
+        gets that setting now, its connection untouched. Read back, by the
+        card's address."""
+        keys = self.device_keys()["nics"]
+        said = []
+        for c in cards:
+            key = keys.get(mac_ok(c["mac"]))
+            if not key:
+                raise VirtError(f"the new VM has no {_card_word(c)}")
+            self._wait(E.nic_set(self.es, self.moid, int(key), start_connected=bool(c["at_start"])))
+            got = next((n for n in E.vm_detail(self.es, self.moid)["nics"] if str(n["key"]) == str(key)), {})
+            if bool(got.get("start_connected")) is not bool(c["at_start"]):
+                raise VirtError(f"the host did not keep {_card_word(c)}'s setting to connect at power-on")
+            said.append(f"{_card_word(c)} set {'to' if c['at_start'] else 'not to'} connect at power-on, "
+                        f"as on the old VM ({'connected' if c['connected'] else 'not connected'} now, as it was)")
+        return "; ".join(said)
 
     def boot_disk_first(self) -> None:
         disks = E.vm_detail(self.es, self.moid)["disks"]
@@ -763,7 +1468,8 @@ class Esxi:
                 pass
             raise
         return {"vm": self.moid, "cd": (keys["cdroms"] or [""])[0],
-                "tcard": keys["nics"].get(mac_ok(transfer["dst_mac"]), "")}
+                "tcard": keys["nics"].get(mac_ok(transfer["dst_mac"]), ""),
+                "tools_clock": dict(src.get("tools_clock") or {})}  # put back on arrival (F63)
 
     def cd_out(self, key) -> None:
         """The receiver CD taken out of the new VM. The moved system's kernel
@@ -832,11 +1538,42 @@ def _esxi_major(version: str) -> int:
     return int(m.group(1)) if m else 0
 
 
+def _vmx_bool(v: str) -> str:
+    """A VMX setting as the host means it: VM 125 read "0" while it was off
+    and "FALSE" while it ran, for the one value that was set."""
+    t = str(v).strip().strip('"').lower()
+    return "TRUE" if t in ("1", "true", "yes") else "FALSE" if t in ("0", "false", "no") else str(v)
+
+
+# F63 (10 December 2026): VMware Tools set the guest's clock from the host when
+# their service starts, and the engine starts them again on the new VM. So a
+# moved system took the new host's clock: AlmaLinux 8.9 jumped 513 s, the gap
+# between two test hosts' clocks, one second after it arrived, and a system
+# kept right by NTP takes a wrong host's time the same way (the test hosts run
+# 69 minutes fast). vMotion moves nothing of the kind. Measured on ESXi 8.0.3
+# with open-vm-tools 12.2.5, a guest 100 s behind its host:
+#   - tools.startup: a step at a start of the tools; none with it FALSE.
+#   - a card added to or taken from the running VM: the host resets the tools'
+#     channel and sends Time_Synchronize, a step, while EITHER continue OR
+#     resume.disk is on (both on unless a VM says otherwise). With startup
+#     alone FALSE, Debian 12 still jumped 513 s on arrival, when its transfer
+#     card came out. With both FALSE, no step; either one back, a step.
+#   - a plain settings change: no step. The host takes each of the three
+#     while the VM runs, set or taken away, at the next event.
+# So a running move's new VM is built with all three FALSE and has the VM's own
+# values back once its last device change is done; the source has them FALSE
+# from before its transfer card is added until that card is out (or the old
+# copy is off), then its own again. continue also covers a snapshot, which a
+# backup takes, while the move runs.
+TOOLS_CLOCK = ("time.synchronize.tools.startup", "time.synchronize.continue", "time.synchronize.resume.disk")
+
+
 def esxi_spec(src: dict, *, name: str, datastore: str, nets: list[dict], transfer: dict | None,
               iso: str | None, target: str = "") -> str:
     """The new VM's ESXi configuration (ConfigSpec XML). From an ESXi source:
     the same controllers in the same PCI slots, the same hardware version.
-    From Proxmox: one paravirtual SCSI controller and VMXNET3 cards.
+    From Proxmox: what esxi_from_pve says (Linux: one paravirtual SCSI
+    controller and VMXNET3 cards; Windows: SATA and E1000e).
 
     `target`: the new host's ESXi version. ESXi 8 gives a new VM of hardware
     20 or later the layout "acpiHostBridges" unless told otherwise, and in
@@ -865,22 +1602,35 @@ def esxi_spec(src: dict, *, name: str, datastore: str, nets: list[dict], transfe
             shared = f"<sharedBus>{_x(c['shared'])}</sharedBus>" if c["type"] not in ("VirtualAHCIController", "VirtualNVMEController") else ""
             changes.append(E._change("add", f'<device xsi:type="{c["type"]}"><key>{key}</key>{slot}'
                                             f"<busNumber>{int(c.get('bus') or 0)}</busNumber>{shared}</device>"))
-        disk_where = [(ctrl_keys.get(d["ctrl_key"]), d.get("unit") or 0) for d in src["disks"]]
+        # A disk on IDE sits on one of the two IDE controllers every ESXi VM
+        # has (keys 200 and 201, on its chipset), so there is nothing to build
+        # for it. A VM that came from Proxmox with its disk on IDE has one
+        # (openSUSE, 11 December 2026): it passed the check and its move
+        # between two ESXi hosts failed at the start (F129).
+        disk_where = [(200 + int(d.get("bus") or 0) if d.get("ctrl") == "VirtualIDEController"
+                       else ctrl_keys.get(d["ctrl_key"]), d.get("unit") or 0) for d in src["disks"]]
         if any(k is None for k, _ in disk_where):
             raise VirtError("a disk of the VM sits on a controller that cannot be built on the new VM")
         cd_ctrl = next((ctrl_keys[c["key"]] for c in src["controllers"] if c["type"] == "VirtualAHCIController"), None)
         guest = src.get("guest_id") or "otherLinux64Guest"
     else:
-        key -= 1
-        scsi = key
-        changes.append(E._change("add", f'<device xsi:type="ParaVirtualSCSIController"><key>{scsi}</key>'
-                                        "<busNumber>0</busNumber><sharedBus>noSharing</sharedBus></device>"))
-        units = [u for u in range(16) if u != 7]
-        if len(src["disks"]) > len(units):
-            raise VirtError("more disks than one controller holds")
-        disk_where = [(scsi, units[i]) for i in range(len(src["disks"]))]
+        like = esxi_from_pve(src)
+        guest = like["guest"]
         cd_ctrl = None
-        guest = "otherLinux64Guest"
+        if like["disk"] == "ide":
+            # the two IDE controllers every ESXi VM has, keys 200 and 201
+            disk_where = [(200 + bus, unit) for bus, unit in like["places"]]
+        else:
+            key -= 1
+            ctl = key
+            if like["disk"] == "sata":
+                changes.append(E._change("add", f'<device xsi:type="VirtualAHCIController"><key>{ctl}</key>'
+                                                "<busNumber>0</busNumber></device>"))
+                cd_ctrl = ctl          # the CD at its unit 29, beside the disks
+            else:
+                changes.append(E._change("add", f'<device xsi:type="ParaVirtualSCSIController"><key>{ctl}</key>'
+                                                "<busNumber>0</busNumber><sharedBus>noSharing</sharedBus></device>"))
+            disk_where = [(ctl, unit) for _, unit in like["places"]]
     for d, (ck, unit) in zip(src["disks"], disk_where):
         key -= 1
         kb = int(math.ceil(d["bytes"] / 1024))
@@ -908,12 +1658,14 @@ def esxi_spec(src: dict, *, name: str, datastore: str, nets: list[dict], transfe
     extra = []
     for i, (n, m) in enumerate(zip(src["nics"], nets)):
         key -= 1
-        t = n["model"] if n["model"] in ESXI_NICS else "VirtualVmxnet3"
+        t = n["model"] if src["flavor"] == "esxi" and n["model"] in ESXI_NICS else \
+            esxi_from_pve(src)["nic"] if src["flavor"] != "esxi" else "VirtualVmxnet3"
         slot = f"<slotInfo xsi:type=\"VirtualDevicePciBusSlotInfo\"><pciSlotNumber>{n['slot']}</pciSlotNumber></slotInfo>" \
             if src["flavor"] == "esxi" and n.get("slot") is not None else ""
+        on = "true" if card_on(n, iso is not None) else "false"      # F137
         changes.append(E._change("add", f'<device xsi:type="{t}"><key>{key}</key>'
                                         + E._net_backing(E.check_name(m["network"], "network"))
-                                        + "<connectable><startConnected>true</startConnected><allowGuestControl>true"
+                                        + f"<connectable><startConnected>{on}</startConnected><allowGuestControl>true"
                                         "</allowGuestControl><connected>false</connected></connectable>" + slot
                                         + f"<addressType>manual</addressType><macAddress>{mac_ok(n['mac'])}</macAddress></device>"))
         if not mac_ok(n["mac"]).startswith("00:50:56"):
@@ -930,28 +1682,53 @@ def esxi_spec(src: dict, *, name: str, datastore: str, nets: list[dict], transfe
                                         "</macAddress></device>"))
     if src["flavor"] == "esxi":
         extra += sorted((src.get("featmask") or {}).items())
+    if iso is not None:
+        extra += [(k, "FALSE") for k in TOOLS_CLOCK]  # until its last device change on arrival (F63)
     ver = src.get("hw_version") if src["flavor"] == "esxi" and re.match(r"^vmx-\d+$", src.get("hw_version") or "") else ""
     opts = "".join(f"<extraConfig><key>{_x(k)}</key><value xsi:type=\"xsd:string\">{_x(v)}</value></extraConfig>"
                    for k, v in extra)
     return (f"<name>{_x(E.check_name(name, 'VM name'))}</name>"
             + (f"<version>{ver}</version>" if ver else "")
+            # the SMBIOS UUID the system reads, kept (F123): in vSphere's form
+            + (f"<uuid>{vmware_uuid(src['uuid'])}</uuid>" if uuid_ok(src.get("uuid")) else "")
             + f"<guestId>{_x(guest)}</guestId>"
             + f"<files><vmPathName>{_x(E.ds_path(ds))}</vmPathName></files>"
             + f"<numCPUs>{cpus}</numCPUs><numCoresPerSocket>{cps}</numCoresPerSocket>"
             + f"<memoryMB>{int(src['memory_mb'])}</memoryMB>"
             + "".join(changes) + opts
-            + "<bootOptions><efiSecureBootEnabled>false</efiSecureBootEnabled>"
+            + "<bootOptions><efiSecureBootEnabled>"
+            + ("true" if iso is None and src.get("secure_boot") and src["firmware"] == "efi" else "false")
+            + "</efiSecureBootEnabled>"
             + ("<bootOrder xsi:type=\"VirtualMachineBootOptionsBootableCdromDevice\"/>" if iso is not None else "")
             + "</bootOptions>"
             + f"<firmware>{'efi' if src['firmware'] == 'efi' else 'bios'}</firmware>"
+            # A running system that saw hardware virtualization keeps its flags
+            # (vmx, ept, vpid...): the receiver refuses a machine without them
+            # (9 December 2026, a Proxmox VM of processor type "host" on a host
+            # that offers it). The VM's own setting from ESXi; the guest's view
+            # from Proxmox, which the check reads (vmmove.check).
+            + ("<nestedHVEnabled>true</nestedHVEnabled>" if src.get("nested") else "")
             + _layout_xml(src, target))
 
 
 def _layout_xml(src: dict, target: str) -> str:
     """The VM's own motherboard layout for the new VM, on a host that knows
-    the word (ESXi 8). A VM from an older host has the classic one."""
-    if src["flavor"] != "esxi" or _esxi_major(target) < 8:
+    the word (ESXi 8). A VM from an older host has the classic one, and so
+    does a VM from Proxmox.
+
+    From Proxmox it was no layout at all, which on ESXi 8 is the newer one
+    (seen 9 December 2026). There every card and the disk controller sit on
+    root buses of their own that only the ACPI tables announce, and on a move
+    across hypervisors the receiver gives those tables' pages to the moving
+    system as memory (firmwareFor): the moved kernel loaded no ACPI namespace
+    ("AE_NO_ACPI_TABLES"), found no network card and waited ten minutes for
+    nothing. The arrived system could not have found them either: it keeps
+    its old ACPI view and looks for new devices by scanning, and only the
+    classic layout puts them behind bridges a scan of bus 0 reaches."""
+    if src["flavor"] not in ("esxi", "proxmox") or _esxi_major(target) < 8:
         return ""
+    if src["flavor"] == "proxmox":
+        return "<motherboardLayout>i440bxHostBridge</motherboardLayout>"
     layout = src.get("layout") if src.get("layout") in ("i440bxHostBridge", "acpiHostBridges") else "i440bxHostBridge"
     return f"<motherboardLayout>{layout}</motherboardLayout>"
 

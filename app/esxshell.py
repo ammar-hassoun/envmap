@@ -95,6 +95,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import threading
 import time
 import urllib.parse
 
@@ -292,7 +293,35 @@ def why_not(err: str, port) -> str:
         return f"port {port} does not answer from EnvMap (SSH switched off, or a firewall in between)"
     if "could not resolve" in low or "name or service not known" in low:
         return "its name does not resolve from EnvMap"
-    return (err.splitlines() or ["ssh gave no reason"])[-1][:240]
+    if not err.strip():
+        # ssh says nothing at LogLevel=ERROR when the connection is closed
+        # before SSH begins (D6, 11 December 2026, once through a relay; the
+        # page read "ssh gave no reason")
+        return ("the connection was closed before SSH began, and ssh said nothing more: the far end may be "
+                "turning new connections away (sshd's MaxStartups), or something in between dropped it; try again")
+    return err.splitlines()[-1][:240]
+
+
+_MSG_ID = re.compile(r"^Virtual machine message ([A-Za-z0-9_.:-]+):[ \t]*$", re.M)
+
+
+def cd_lock_answer(said: str) -> tuple[str, str] | None:
+    """(message id, the number of its yes) when what `vim-cmd vmsvc/message`
+    shows is ESXi's question about a CD whose door the guest locked; None for
+    any other question, which is never answered here. ESXi 8.0.3 prints it so
+    (11 December 2026), with no `msg.` id in the text:
+
+        Virtual machine message 81621851:
+        The guest operating system has locked the CD-ROM door and is probably
+        using the CD-ROM, ... Disconnect anyway and override the lock?
+           0. button.yes (Yes)
+           1. button.no (No) [default]
+    """
+    m = _MSG_ID.search(said or "")
+    if not m or not re.search(r"locked the CD-ROM door", said[m.end():], re.I):
+        return None
+    yes = re.search(r"^[ \t]*(\d+)\.[ \t]*(?:button\.yes\b|Yes\b)", said[m.end():], re.M)
+    return (m.group(1), yes.group(1)) if yes else None
 
 
 # ── the .vmx file ──────────────────────────────────────────────
@@ -321,8 +350,9 @@ def vmx_text(src: dict, *, name: str, stem: str, nets: list[dict], transfer: dic
     """The new VM as a .vmx file, and the disks to make beside it as
     [(file name, size in KiB)]. From an ESXi source: the same controllers in
     the same PCI slots, the same hardware version, every card in its slot with
-    its own address. From Proxmox: one paravirtual SCSI controller and VMXNET3
-    cards. The same choices as moveside.esxi_spec makes through the API.
+    its own address. From Proxmox: moveside.esxi_from_pve (Linux: paravirtual
+    SCSI and VMXNET3; Windows: SATA and E1000e). The same choices as
+    moveside.esxi_spec makes through the API.
 
     With `iso_file` None the VM gets an empty CD drive, no transfer card, and
     starts from its disk: the new VM of a powered-off move (coldside)."""
@@ -342,22 +372,41 @@ def vmx_text(src: dict, *, name: str, stem: str, nets: list[dict], transfer: dic
     put("config.version", "8")
     put("virtualHW.version", int(hw))
     put("displayName", E.check_name(name, "VM name"))
-    put("guestOS", vmx_guest(src.get("guest_id", "")) if src["flavor"] == "esxi" else "otherlinux-64")
+    put("guestOS", vmx_guest(src.get("guest_id", "") if src["flavor"] == "esxi"
+                             else moveside.esxi_from_pve(src)["guest"]))
     put("memSize", int(src["memory_mb"]))
     if src["flavor"] == "esxi":
         for k, v in sorted((src.get("featmask") or {}).items()):
             put(k, v)
     put("numvcpus", cpus)
+    if src.get("nested"):
+        put("vhv.enable", "TRUE")      # hardware virtualization shown to the guest, as it was (esxi_spec)
     if cps > 1:
         put("cpuid.coresPerSocket", cps)
     put("firmware", "efi" if src["firmware"] == "efi" else "bios")
     if src["firmware"] == "efi":
-        put("uefi.secureBoot.enabled", "FALSE")
+        # kept for a VM that never starts from the receiver CD (F121)
+        put("uefi.secureBoot.enabled", "TRUE" if iso_file is None and src.get("secure_boot") else "FALSE")
     if iso_file is not None:
         # the CD before the disk, at every start: see the module's notes
         put("bios.bootOrder", "cdrom,hdd")
+        # VMware Tools do not set the clock from the host when they start on
+        # arrival, nor when the CD and card change (moveside.TOOLS_CLOCK,
+        # F63). The shell cannot change a running VM's settings, so these
+        # stay, and the move says so
+        for k in moveside.TOOLS_CLOCK:
+            put(k, "FALSE")
     put("nvram", f"{stem}.nvram")
-    put("uuid.action", "create")
+    u = moveside.vmware_uuid(src.get("uuid", ""))
+    if u:
+        # the SMBIOS UUID the system reads, kept (F123); "keep" so the host
+        # neither makes a new one nor asks whether the VM was moved or copied
+        h = u.replace("-", "")
+        put("uuid.bios", " ".join(h[i:i + 2] for i in range(0, 16, 2)) + "-"
+            + " ".join(h[i:i + 2] for i in range(16, 32, 2)))
+        put("uuid.action", "keep")
+    else:
+        put("uuid.action", "create")
     if src["flavor"] == "esxi" and src.get("layout") == "acpiHostBridges":
         # the VM has ESXi 8's newer motherboard layout: the same for the new VM,
         # or its devices would sit elsewhere (seen on a real host, 28 November
@@ -398,17 +447,24 @@ def vmx_text(src: dict, *, name: str, stem: str, nets: list[dict], transfer: dic
             if c.get("slot") is not None:
                 put(f"{p}.pciSlotNumber", int(c["slot"]))
             names[c["key"]] = p
-        where = [(names.get(d["ctrl_key"]), d.get("unit") or 0) for d in src["disks"]]
+        # IDE is part of every VM's chipset: a disk there needs no controller line (F129)
+        where = [(f"ide{int(d.get('bus') or 0)}" if d.get("ctrl") == "VirtualIDEController"
+                  else names.get(d["ctrl_key"]), d.get("unit") or 0) for d in src["disks"]]
         if any(p is None for p, _ in where):
             raise VirtError("a disk of the VM sits on a controller that cannot be built on the new VM")
     else:
-        put("scsi0.present", "TRUE")
-        put("scsi0.virtualDev", "pvscsi")
-        put("scsi0.sharedBus", "none")
-        units = [u for u in range(16) if u != 7]
-        if len(src["disks"]) > len(units):
-            raise VirtError("more disks than one controller holds")
-        where = [("scsi0", units[i]) for i in range(len(src["disks"]))]
+        like = moveside.esxi_from_pve(src)
+        if like["disk"] == "ide":
+            where = [(f"ide{bus}", unit) for bus, unit in like["places"]]
+        elif like["disk"] == "sata":
+            put("sata0.present", "TRUE")
+            sata_bus = 0               # the CD at its unit 29, beside the disks
+            where = [("sata0", unit) for _, unit in like["places"]]
+        else:
+            put("scsi0.present", "TRUE")
+            put("scsi0.virtualDev", "pvscsi")
+            put("scsi0.sharedBus", "none")
+            where = [("scsi0", unit) for _, unit in like["places"]]
     disks = []
     for i, (d, (p, unit)) in enumerate(zip(src["disks"], where)):
         fname = f"{stem}.vmdk" if i == 0 else f"{stem}_{i}.vmdk"
@@ -447,13 +503,27 @@ def vmx_text(src: dict, *, name: str, stem: str, nets: list[dict], transfer: dic
         put(f"{p}.startConnected", "TRUE" if at_power_on else "FALSE")
 
     for i, (n, m) in enumerate(zip(src["nics"], nets)):
-        card(i, VMX_NIC.get(n.get("model", ""), "vmxnet3"), m["network"], n["mac"],
-             n.get("slot") if src["flavor"] == "esxi" else None)
+        # F137: as the old VM has the card. A running VM's card that is
+        # connected now but set not to connect at power-on is written not to,
+        # and connected by hand after each start (by_hand): the shell cannot
+        # change that setting once the VM runs
+        running = iso_file is not None
+        card(i, VMX_NIC.get(n.get("model", "") if src["flavor"] == "esxi" else moveside.esxi_from_pve(src)["nic"],
+                            "vmxnet3"), m["network"], n["mac"],
+             n.get("slot") if src["flavor"] == "esxi" else None,
+             at_power_on=moveside.card_on(n, running) and not (running and by_hand(n)))
     if transfer is not None:
         # the transfer card is connected by hand after each start (EsxiShell.start):
         # disconnected at the end, it then stays disconnected for good
         card(len(src["nics"]), "vmxnet3", transfer["dst_net"], transfer["dst_mac"], at_power_on=False)
     return "\n".join(lines) + "\n", disks
+
+
+def by_hand(n: dict) -> bool:
+    """A running VM's card that is connected now and set not to connect at
+    power-on: on the shell road the new VM's card is written not to, and
+    connected by hand after each start, like the transfer card (F137)."""
+    return n.get("connected") is True and n.get("at_start") is False
 
 
 def _key(line: str) -> str:
@@ -509,15 +579,24 @@ class EsxiShell(moveside.Esxi):
     road = "shell"
 
     def __init__(self, conn: dict, moid: str | None = None, guest_user: str = "",
-                 guest_password: str = "", guest_host: str = "", who: str = "", guest_fixed: bool = False):
+                 guest_password: str = "", guest_host: str = "", who: str = "", guest_fixed: bool = False,
+                 guest_uuid: str = ""):
         super().__init__(conn, moid, guest_user, guest_password)
         self.guest_host, self.who = (guest_host or "").strip(), who
         self.guest_fixed = guest_fixed         # the address was settled when the move was checked
+        # the firmware UUID the system read when the move was checked, proven
+        # then to be this VM's system (F128)
+        self.known_uuid = moveside.uuid_ok(guest_uuid)
+        self.sys_uuid = ""                     # what the system at the address reads, once proven
+        self._proven = False                   # the machine at the address was shown to be this VM
+        self._new_key = False                  # the last guest contact wrote its key down
+        self._refused = ""                     # why the machine at the address is not taken for this VM
         self.card_mac = ""
         self.pinned: list[str] = []            # keys written down by a first contact, for the check to show
         self._guest_at: tuple[str, int] | None = None
         self._said = ""                        # what the guest's last command said on its error stream
         self.tcard = ""                        # the new VM's transfer card: connected by hand after a start
+        self.hand: list[str] = []              # the VM's own cards connected by hand after a start (by_hand)
         self.cd = ""                           # the new VM's receiver CD: a reset must find it connected
         self.made_vmx = ""                     # the settings file EnvMap wrote for this VM, when it made it
         self.blank = False                     # the new VM's disks hold nothing yet (its first start)
@@ -675,13 +754,91 @@ class EsxiShell(moveside.Esxi):
         self._guest_at = (raw, port)
         return self._guest_at
 
+    @property
+    def _gpin(self) -> str:
+        return f"move:guest:{self.conn.get('id', '')}:{self.moid}"
+
+    # Who answers at the address (F128). VMware Tools report the guest's
+    # addresses, but another machine can answer at one of them: an old copy
+    # started again, a clone, or a machine on another network with the same
+    # private address. Measured on 11 December 2026: a copy of a test VM,
+    # started on Proxmox, had the VM's address and card address, and answered
+    # SSH in its place; the check read that machine's kernel, and a move would
+    # have frozen it. So before anything is read from the machine or run in
+    # it, it shows that it is this VM. First by the firmware UUID it reads,
+    # against this VM's (vSphere prints it with its first three groups byte-
+    # swapped). A system moved here while running reads an earlier VM's until
+    # it restarts (F123), so failing that, it writes a word only EnvMap knows
+    # into this VM's own log through VMware Tools, and the host's shell looks
+    # for the word there: no other machine can write into this VM's log.
+    PROVE = """echo "uuid=$(cat /sys/class/dmi/id/product_uuid 2>/dev/null)"
+t=$(command -v vmware-rpctool 2>/dev/null || command -v vmtoolsd 2>/dev/null)
+case "$t" in
+  *vmware-rpctool) s=$("$t" 'log @WORD@' 2>&1);;
+  ?*) s=$("$t" --cmd 'log @WORD@' 2>&1);;
+  *) s="neither vmware-rpctool nor vmtoolsd is installed";;
+esac
+echo "said=$(printf '%s' "$s" | tr '\n' ' ' | cut -c1-200)"
+"""
+
+    def _prove(self) -> None:
+        if self._proven:
+            return
+        if self._refused:
+            raise VirtError(self._refused)     # asked once: another question would cost it another sign-in
+        host, _ = self._guest()
+        d = E.vm_detail(self.es, self.moid)
+        want = moveside.vmware_uuid(d.get("uuid") or "")
+        word = "envmap-whoami-" + secrets.token_hex(8)
+        _, out = self.exec(self.PROVE.replace("@WORD@", word), timeout=60, raw=True)
+        seen = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+        got, said = moveside.uuid_ok(seen.get("uuid")), (seen.get("said") or "").strip()
+        if got and got in (want, self.known_uuid):
+            self.sys_uuid, self._proven = got, True
+            return
+        log = self._vol(d.get("vmx") or "").rsplit("/", 1)[0] + "/vmware.log"
+        for i in range(3):
+            n = self.sh(f"grep -c -F -e {q(word)} {q(log)} 2>/dev/null || true", timeout=60).strip()
+            if n.isdigit() and int(n):
+                self.sys_uuid, self._proven = got, True
+                if got:
+                    self.pinned.append(f"the system at {host} reads the firmware UUID {got}, an earlier VM's (it "
+                                       "was moved here while running and has not restarted since); VMware Tools in "
+                                       "it wrote to this VM's own log, which shows it is this VM")
+                return
+            if i < 2:
+                time.sleep(1)
+        kept = ""
+        if self._new_key:
+            # the key written down at this contact is that other machine's:
+            # kept, it would refuse the VM itself once the address is right
+            old = pam.forget_pin(self._gpin) or {}
+            self.pinned = [p for p in self.pinned if not p.startswith(f"first SSH contact with the guest at {host}:")]
+            from . import auth
+            auth.audit(self.who or "envmap", "virt_move_ssh_key_forgotten", host,
+                       f"{self._gpin}: not this VM ({', '.join(old.get('fingerprints') or [])})"[:300])
+            kept = " The key it showed was not kept."
+        self._refused = (f"the machine that answers SSH at {host} is not shown to be this VM, so nothing was run "
+                        f"in it: it reads the firmware UUID {got or '(none)'} where this VM's is {want or '(none)'}, "
+                        f"and a word it was asked to write through VMware Tools did not reach this VM's log "
+                        f"({said or 'it gave no reason'}). Another machine answers at this address: an old copy "
+                        "started again, a clone, or a machine on another network with the same address. Take that "
+                        "machine off the address, or give the address this VM is reached at under Guest address "
+                        "for SSH." + kept)
+        raise VirtError(self._refused)
+
     def _gsh(self, command: str, stdin: bytes = b"", timeout: float = 60) -> tuple[int, bytes]:
+        self._prove()
+        return self._gsh_raw(command, stdin, timeout)
+
+    def _gsh_raw(self, command: str, stdin: bytes = b"", timeout: float = 60) -> tuple[int, bytes]:
         if not self.user:
             raise VirtError("the guest's own sign-in is needed to reach into an ESXi guest")
         host, port = self._guest()
         code, out, err, new = ssh(host, port, self.user, self.password, command,
-                                  pin=f"move:guest:{self.conn.get('id', '')}:{self.moid}", who=self.who,
+                                  pin=self._gpin, who=self.who,
                                   stdin=stdin, timeout=timeout, methods=GUEST_METHODS)
+        self._new_key = bool(new)
         for f in new:
             self.pinned.append(f"first SSH contact with the guest at {host}: its key was written down ({f})")
         if code == 124:
@@ -706,11 +863,11 @@ class EsxiShell(moveside.Esxi):
         k = out.find(mark.encode() + b"\n")
         return None if k < 0 else out[k + len(mark) + 1:]
 
-    def exec(self, script: str, timeout: float = 300) -> tuple[int, str]:
+    def exec(self, script: str, timeout: float = 300, raw: bool = False) -> tuple[int, str]:
         """The script runs as root: directly when signed in as root, otherwise
         through sudo without a password (which the user must have)."""
         mark = "envmap-" + secrets.token_hex(8)
-        code, out = self._gsh(self._root("/bin/sh -s 2>&1"),
+        code, out = (self._gsh_raw if raw else self._gsh)(self._root("/bin/sh -s 2>&1"),
                               stdin=f"printf '%s\\n' {mark}\n{script}\n".encode(), timeout=timeout + 15)
         body = self._after(mark, out)
         if body is None:
@@ -755,10 +912,51 @@ class EsxiShell(moveside.Esxi):
     def _device(self, key) -> dict:
         return next((d for d in E.vm_detail(self.es, self.moid)["devices"] if str(d["key"]) == str(key)), {})
 
-    def _connect(self, key, on: bool) -> None:
-        self.sh(f"vim-cmd vmsvc/device.connection {self._vmid} {int(key)} {1 if on else 0}")
+    def _connect(self, key, on: bool, cd: bool = False) -> None:
+        command = f"vim-cmd vmsvc/device.connection {self._vmid} {int(key)} {1 if on else 0}"
+        if cd and not on:
+            self._cd_disconnect(command)
+        else:
+            self.sh(command)
         self._until(lambda: bool(self._device(key).get("connected")) is on,
                     f"the device was not {'connected' if on else 'disconnected'}", 30)
+
+    def _cd_disconnect(self, command: str) -> None:
+        """A CD disconnected while ESXi's question about it is answered. The
+        moved system's kernel locks the door of a CD it sees, and the engine
+        leaves the receiver's CD in the drive for the host to take out. ESXi
+        then asks whether to disconnect anyway, `vim-cmd` waits for the answer,
+        and after four minutes ESXi answers No itself and the disconnect fails
+        ("Connection control operation failed"; D6c, the first move on this
+        road on real hosts, 11 December 2026: vmware.log `Msg_Question
+        msg.cdromdisconnect.locked`, then `reply=1` at 4 min, and the transfer
+        card's removal after it was refused, "Another task is already in
+        progress"). The shell shows the question with `vim-cmd vmsvc/message`;
+        that one question is answered yes while this command runs, as the API
+        road does (`moveside.Esxi.cd_out`), and no other."""
+        box: dict = {}
+
+        def run() -> None:
+            try:
+                box["out"] = self.sh(command, timeout=300)
+            except VirtError as e:
+                box["err"] = e
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        t.join(3)              # with the door open it ends at once: no question, no second sign-in
+        answered = False
+        while t.is_alive():
+            if not answered:
+                try:
+                    yes = cd_lock_answer(self.sh(f"vim-cmd vmsvc/message {self._vmid}", timeout=60))
+                    if yes:
+                        self.sh(f"vim-cmd vmsvc/message {self._vmid} {q(yes[0])} {yes[1]}", timeout=60)
+                        answered = True
+                except VirtError:
+                    pass       # asked again at the next look; the command's own end is what decides
+            t.join(2)
+        if "err" in box:
+            raise box["err"]
 
     def add_card(self, mac: str, network: str, vlan: str = "", model: str = "vmxnet3") -> str:
         """vim-cmd adds a card with an address VMware chooses, not the one
@@ -858,6 +1056,10 @@ class EsxiShell(moveside.Esxi):
             if self.tcard and not self._device(self.tcard).get("connected"):
                 # the transfer card does not connect at power-on by itself (vmx_text)
                 self._connect(self.tcard, True)
+            for k in self.hand:
+                # the system's own cards that were connected without connecting at power-on (by_hand)
+                if not self._device(k).get("connected"):
+                    self._connect(k, True)
         except VirtError as e:
             # it runs, but not as a whole receiver: without its CD it starts
             # whatever its disks hold, and once the copy is there that is a
@@ -869,6 +1071,14 @@ class EsxiShell(moveside.Esxi):
                 off = f"It could not be powered off again ({e2}): power it off now"
             raise ShellError(f"{e}. {off}: a receiver that did not come up whole is not left running, because "
                              "without its CD the VM starts whatever its disks hold") from e
+
+    def restart_from_disk(self) -> None:
+        """Power off and on as an ordinary VM: its receiver CD is put out of
+        use already, so the start does not look for it."""
+        self.cd = None
+        if self.status() == "running":
+            self.stop()
+        self.start()
 
     def stop(self) -> None:
         if self.status() == "stopped":
@@ -942,10 +1152,45 @@ class EsxiShell(moveside.Esxi):
         raise VirtError("the host's shell cannot change a running VM's start order: after a move the receiver CD "
                         "is dealt with by cd_done")
 
+    def cards_at_start(self, cards: list[dict]) -> str:
+        """F137, on a running VM the shell cannot change: a card connected now
+        and set not to connect at power-on was written so and connected by
+        hand (by_hand), so it is right already. A card not connected now and
+        set to connect at power-on stays not connected at the next start,
+        which is said, with what to tick."""
+        said = []
+        for c in cards:
+            if by_hand(c):
+                said.append(f"{moveside._card_word(c)} set not to connect at power-on, as on the old VM, "
+                            "and connected now, as it was")
+            else:
+                said.append(f"{moveside._card_word(c)} is not connected, as it was when the system moved, and "
+                            "does not connect at the VM's next power-on either, while the old VM's did: the host's "
+                            "shell cannot change that on a running VM. Tick Connect at power on for it in the "
+                            "host's own client if it should")
+        return "; ".join(said)
+
+    def tools_clock_back(self, values: dict, whose: str = "the new VM") -> str:
+        """The API road puts the TOOLS_CLOCK settings back once the move no
+        longer changes the VM's devices; the shell cannot change a running
+        VM's settings, so the lines written at build stay, and this says what
+        they do and how they are taken out (F63)."""
+        values = values if isinstance(values, dict) else {}
+        if all(moveside._vmx_bool(values.get(k) or "") == "FALSE" for k in moveside.TOOLS_CLOCK):
+            return (f"VMware Tools' clock settings on {whose} are the VM's own ("
+                    + ", ".join(f"{k} = {values[k]}" for k in moveside.TOOLS_CLOCK) + ")")
+        had = ", ".join(f"{k} = {values[k]}" for k in moveside.TOOLS_CLOCK if values.get(k))
+        return ("VMware Tools did not set the clock from the host while the move started them and changed the new "
+                "VM's devices, so the system kept its own time. The new VM keeps those settings ("
+                + ", ".join(f"{k} = FALSE" for k in moveside.TOOLS_CLOCK) + "), because the host's shell cannot "
+                "change a running VM's settings: VMware Tools will not set the clock at their start, after a "
+                "snapshot or at a device change until they are taken out (the host's own client: Edit settings, VM "
+                "Options, Advanced, Configuration parameters)" + (f"; the VM had {had}" if had else ""))
+
     def cd_out(self, key) -> str | None:
         if not str(key or "").strip():
             return None
-        self._connect(key, False)
+        self._connect(key, False, cd=True)
         return "the receiver CD disconnected (the host's shell cannot take it out of a running VM)"
 
     def cd_done(self, key, iso: str) -> str:
@@ -962,7 +1207,7 @@ class EsxiShell(moveside.Esxi):
         why: list[str] = []
         if str(key or "").strip():
             try:
-                self._connect(key, False)
+                self._connect(key, False, cd=True)
             except VirtError as e:
                 why.append(f"it could not be disconnected: {e}")
             try:
@@ -1127,6 +1372,10 @@ class EsxiShell(moveside.Esxi):
             keys = self.device_keys()
             cd = (keys["cdroms"] or [""])[0]
             tcard = keys["nics"].get(moveside.mac_ok(transfer["dst_mac"]), "") if transfer is not None else ""
+            hand = [str(keys["nics"].get(moveside.mac_ok(n["mac"])) or "") for n in src["nics"]
+                    if iso is not None and by_hand(n)]
+            if any(not k for k in hand):
+                raise VirtError("the host registered the new VM without one of the VM's network cards")
             if iso is not None and (not cd or not tcard):
                 # without them the receiver cannot start or cannot be reached,
                 # and that would only show much later, as something else
@@ -1139,7 +1388,8 @@ class EsxiShell(moveside.Esxi):
             raise
         # the mark stays in the folder until the move is over (settle): whatever
         # happens before then, `unmake` still knows the folder is this move's
-        return {"vm": self.moid, "cd": cd, "vmx": plan["vmx"], "tcard": tcard}
+        return {"vm": self.moid, "cd": cd, "vmx": plan["vmx"], "tcard": tcard, "hand": hand,
+                "tools_clock": dict(src.get("tools_clock") or {})}
 
     def create(self, cfg_xml: str) -> str:
         raise VirtError("on the free ESXi licence a VM is built through the host's shell, not created through the API")

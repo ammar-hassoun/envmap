@@ -76,7 +76,9 @@ def prepare(job: dict, facts: dict) -> None:
         raise MoveError("the VM is no longer powered off")
     # the new VM: built, and left powered off
     on_esxi = dst.flavor == "esxi"
-    new_name = name if on_esxi else f"{name}-moving"[:60]
+    # on the host the VM is on (D7) the name is the old VM's until it is renamed at the end
+    same_host = on_esxi and job["src"]["conn"] == job["dst"]["conn"]
+    new_name = name if on_esxi and not same_host else f"{name}-moving"[:60]
     plan = None
     if getattr(dst, "road", "") == "shell":
         # written down before any of it is made, so it can be undone from the record
@@ -90,7 +92,8 @@ def prepare(job: dict, facts: dict) -> None:
     # the two CDs: the same helper, told which side it is on and where its disks are
     tok = job["tokens"]["cold"]
     take = {"role": "take", "ip": f"{tr['dst_ip']}/{tr.get('dst_prefix', tr['prefix'])}", "gw": tr.get("dst_gw", ""),
-            "mac": "", "port": vmmove.BOOT_PORT, "token": tok, "disks": coldside.slots(dst.flavor, sizes)}
+            "mac": "", "port": vmmove.BOOT_PORT, "token": tok, "disks": coldside.slots(dst.flavor, sizes),
+            **coldside.windows_take(dst.flavor, facts)}
     give = {"role": "give", "ip": f"{tr['src_ip']}/{tr.get('src_prefix', tr['prefix'])}", "gw": tr.get("src_gw", ""),
             "mac": "", "port": vmmove.BOOT_PORT, "token": tok, "to": f"{tr['dst_ip']}:{vmmove.BOOT_PORT}",
             "disks": coldside.slots(src.flavor, sizes)}
@@ -111,6 +114,11 @@ def prepare(job: dict, facts: dict) -> None:
     th.start()
     vmmove.say(job, f"{NEW} made and started ({b['taker']['name']}, {b['taker']['vm']}): it holds the new VM's "
                     f"{len(sizes)} disk{'s' if len(sizes) != 1 else ''} and waits on the transfer network ({tr['dst_net']})")
+    if src.flavor == "proxmox":
+        # read before the VM's disks are attached to anything: a start after
+        # this is a start during the copy (coldside.pve_starts)
+        b["src_starts"] = coldside.pve_starts(src)
+        keep()
     b["giver"] = gh.plan(coldside.helper_name(jid, "give"), job["src"].get("helper_store", ""))
     keep()
     b["giver"] = gh.make(b["giver"], iso=b["src_iso"], net=tr["src_net"], vlan=tr.get("src_vlan", ""), mac=tr["src_mac"],
@@ -160,6 +168,8 @@ def watch(job: dict) -> None:
                 raise MoveError(f"{label} stopped: {s.get('why') or 'it did not say why'}")
         if ts and gs and ts.get("state") == "done" and gs.get("state") == "done":
             digests = _same_digests(ts, gs, n)
+            if ts.get("note"):
+                vmmove.say(job, f"{NEW}: {ts['note']}")
             vmmove.update(job, lambda c: c.update(progress={"state": "done", "disk": n, "disks": n,
                                                             "done": ts.get("total", 0), "total": ts.get("total", 0),
                                                             "sent": gs.get("sent", 0), "checked": ts.get("checked", 0),
@@ -185,7 +195,9 @@ def watch(job: dict) -> None:
                                 "through its serial console's file on ESXi")
         lead = ts or gs or {}
         step = ""
-        if ts and ts.get("state") == "checking":
+        if ts and ts.get("state") == "settling":
+            step = "every disk is confirmed; the helper on the new host is leaving Windows what it needs there"
+        elif ts and ts.get("state") == "checking":
             step = f"disk {ts.get('disk', 0)} of {n}: reading the new disk back"
         elif lead.get("state") == "copying":
             step = f"disk {lead.get('disk', 0)} of {n}: copying"
@@ -220,7 +232,7 @@ def finish(job: dict) -> None:
         raise MoveError("the VM was started while its disks were being read: the copy may be of a disk that "
                         "changed under it, so it is not kept")
     if src.flavor == "proxmox":
-        started = coldside.pve_started_since(src, job.get("created") or 0)
+        started = coldside.pve_started_since(src, b.get("src_starts"))
         if started:
             raise MoveError("the VM was started and stopped again while its disks were being read: the copy may be "
                             "of a disk that changed under it, so it is not kept")
@@ -229,7 +241,7 @@ def finish(job: dict) -> None:
                             "list; it is powered off now", "error")
     gh, th = _helpers(job, src, dst)
     stamp = time.strftime("%Y%m%d")
-    old = f"{name}-left-{stamp}"
+    old = vmmove.left_name(src, name, job["src"].get("vm"), stamp)
     steps = [(f"{OLD} removed; the VM's disks were only read", gh.drop),
              (f"{NEW} removed", th.drop),
              ("the helper's CD deleted from the old host", lambda: src.delete_iso(b["src_iso"]) if b.get("src_iso") else None),
@@ -243,9 +255,12 @@ def finish(job: dict) -> None:
         steps.append(("the new VM's folder is its own now", lambda: dst.settle(b["making"])))
     if src.flavor == "proxmox":
         steps.append((f"the old VM renamed {old} and kept from starting with its host",
-                      lambda: src.set({"name": re.sub(r"[^A-Za-z0-9.-]", "-", old), "onboot": 0})))
+                      lambda: src.set({"name": old, "onboot": 0})))
     else:
         steps.append((f"the old VM renamed {old}", lambda: src.rename(old)))
+    if dst.flavor == "esxi" and job["src"]["conn"] == job["dst"]["conn"]:
+        # D7: one host has one VM of a name, so the new VM takes it once the old one has let it go
+        steps.append((f"the new VM named {name}", lambda: dst.rename(name)))
     # whatever starts the old VM again (a host restart, an autostart list, a
     # person) finds it off the network: two VMs with one address is the harm
     steps.append(("the old VM's network cards disconnected", src.disconnect_cards))

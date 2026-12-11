@@ -1,0 +1,127 @@
+{
+  "status_code": 200,
+  "items": [
+    {
+      "id": "ttcp_1a2b3c4d5e",
+      "scope_id": "p_shop0001",
+      "scope": {"id": "p_shop0001", "type": "project", "name": "shop-prod", "description": "Shop production", "parent_scope_id": "o_acme00001"},
+      "name": "shop web 01",
+      "description": "Front web server",
+      "created_time": "2026-03-02T09:12:44.123Z",
+      "updated_time": "2026-03-02T09:12:44.123Z",
+      "version": 1,
+      "type": "tcp",
+      "session_max_seconds": 28800,
+      "session_connection_limit": -1,
+      "address": "10.20.0.11",
+      "attributes": {"default_port": 22},
+      "authorized_actions": ["no-op", "read", "update", "delete", "add-host-sources", "set-host-sources", "remove-host-sources", "authorize-session"]
+    },
+    {
+      "id": "tssh_6f7g8h9i0j",
+      "scope_id": "p_shop0001",
+      "scope": {"id": "p_shop0001", "type": "project", "name": "shop-prod", "parent_scope_id": "o_acme00001"},
+      "name": "shop app servers",
+      "type": "ssh",
+      "version": 3,
+      "session_max_seconds": 28800,
+      "session_connection_limit": -1,
+      "host_source_ids": ["hsst_appset001"],
+      "host_sources": [{"id": "hsst_appset001", "host_catalog_id": "hcst_shopcat01"}],
+      "injected_application_credential_source_ids": ["clvlt_sshcert01"],
+      "attributes": {"default_port": 22, "enable_session_recording": false},
+      "authorized_actions": ["read", "authorize-session"]
+    },
+    {
+      "id": "ttcp_db00000001",
+      "scope_id": "p_shop0001",
+      "scope": {"id": "p_shop0001", "type": "project", "name": "shop-prod", "parent_scope_id": "o_acme00001"},
+      "name": "orders database",
+      "type": "tcp",
+      "address": "10.20.5.40",
+      "brokered_credential_source_ids": ["clvlt_pgcreds01"],
+      "attributes": {"default_port": 5432, "default_client_port": 15432},
+      "authorized_actions": ["read", "authorize-session"]
+    },
+    {
+      "id": "ttcp_vault00001",
+      "scope_id": "p_shop0001",
+      "scope": {"id": "p_shop0001", "type": "project", "name": "shop-prod", "parent_scope_id": "o_acme00001"},
+      "name": "vault api",
+      "type": "tcp",
+      "address": "10.20.9.9",
+      "attributes": {"default_port": 8200},
+      "authorized_actions": ["read", "authorize-session"]
+    },
+    {
+      "id": "tssh_cloud00001",
+      "scope_id": "p_lab00001",
+      "scope": {"id": "p_lab00001", "type": "project", "name": "lab", "parent_scope_id": "o_acme00001"},
+      "name": "autoscaled workers",
+      "type": "ssh",
+      "host_source_ids": ["hsplg_aws00001"],
+      "attributes": {"default_port": 22},
+      "authorized_actions": ["read", "authorize-session"]
+    },
+    {
+      "id": "trdp_win0000001",
+      "scope_id": "p_lab00001",
+      "scope": {"id": "p_lab00001", "type": "project", "name": "lab", "parent_scope_id": "o_acme00001"},
+      "name": "windows jump",
+      "type": "rdp",
+      "address": "10.30.0.5",
+      "attributes": {},
+      "authorized_actions": ["read", "authorize-session"]
+    },
+    {
+      "id": "tssh_lost000001",
+      "scope_id": "p_lab00001",
+      "scope": {"id": "p_lab00001", "type": "project", "name": "lab", "parent_scope_id": "o_acme00001"},
+      "name": "old build boxes",
+      "type": "ssh",
+      "host_source_ids": ["hsst_notexport1"],
+      "attributes": {"default_port": 22},
+      "authorized_actions": ["read"]
+    },
+    {
+      "id": "ttcp_twin000001",
+      "scope_id": "p_shop0001",
+      "scope": {"id": "p_shop0001", "type": "project", "name": "shop-prod", "parent_scope_id": "o_acme00001"},
+      "name": "shop web 01 alias",
+      "type": "tcp",
+      "address": "10.20.0.11",
+      "attributes": {"default_port": 22},
+      "authorized_actions": ["read"]
+    },
+    {
+      "id": "tssh_lab0000001",
+      "scope_id": "p_lab00001",
+      "scope": {"id": "p_lab00001", "type": "project", "name": "lab", "parent_scope_id": "o_acme00001"},
+      "name": "lab bastion",
+      "type": "ssh",
+      "address": "127.0.0.1",
+      "attributes": {"default_port": 22022},
+      "authorized_actions": ["read", "authorize-session"]
+    },
+    {
+      "id": "ttcp_hostile001",
+      "scope_id": "p_lab00001",
+      "scope": {"id": "p_lab00001", "type": "project", "name": "<b onmouseover=x>lab</b>", "parent_scope_id": "o_acme00001"},
+      "name": "<img src=x onerror=alert(1)>",
+      "description": "<script>alert(1)</script>",
+      "type": "tcp",
+      "address": "10.30.0.66",
+      "attributes": {"default_port": 22},
+      "authorized_actions": ["read"]
+    },
+    {
+      "id": "ttcp_flag000001",
+      "scope_id": "p_lab00001",
+      "name": "option injection",
+      "type": "tcp",
+      "address": "-oProxyCommand=touch /tmp/x",
+      "attributes": {"default_port": 22},
+      "authorized_actions": ["read"]
+    }
+  ]
+}

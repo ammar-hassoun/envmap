@@ -33,6 +33,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -175,14 +176,40 @@ type leaf struct {
 type plainMount struct {
 	Was, Dir, Type string
 	ReadOnly       bool
+	Flags          uintptr // mount(2) flags and options as it was mounted (F72, mountopts.go)
+	Data           string
+	Bind           string // a mount of part of a filesystem: the place it is bound from again
 }
 
 type storagePlan struct {
-	ctl    int
-	maps   []string // highest first: the order to suspend in
-	tables map[string][]dmTarget
-	leaves map[string]*leaf
-	mounts []plainMount
+	ctl     int
+	maps    []string // highest first: the order to suspend in
+	tables  map[string][]dmTarget
+	leaves  map[string]*leaf
+	mounts  []plainMount
+	letGone bool // the frozen part began letting go of devices (heard)
+}
+
+// heard takes what the frozen part said about the disks on its way (core.c,
+// refingerprint): each leaf's fingerprint taken again once nothing could
+// write to it, and "letgo" when it began letting go of devices. Until then
+// every disk is where it was, and release finds it there without looking: a
+// disk whose filesystem was unmounted no longer matches the fingerprint taken
+// while the system ran (a 4 GiB disk carrying XFS whole, 9 December 2026).
+func (p *storagePlan) heard(said string) {
+	for _, line := range strings.Split(said, "\n") {
+		f := strings.Fields(line)
+		switch {
+		case len(f) == 1 && f[0] == "letgo":
+			p.letGone = true
+		case len(f) == 3 && f[0] == "leaf":
+			if l := p.leaves[f[1]]; l != nil {
+				if b, err := hex.DecodeString(f[2]); err == nil && len(b) == len(l.DiskHash) {
+					copy(l.DiskHash[:], b)
+				}
+			}
+		}
+	}
 }
 
 var devToken = regexp.MustCompile(`\b\d+:\d+\b`)
@@ -309,17 +336,20 @@ func planStorage(keep []string) (*storagePlan, error) {
 	if len(p.leaves) == 0 {
 		return nil, errors.New("no device-mapper mapping here rests on a disk that has to change: nothing to re-point")
 	}
-	b, _ := os.ReadFile("/proc/self/mounts")
-	for _, line := range strings.Split(string(b), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 4 || !strings.HasPrefix(f[0], "/dev/") {
-			continue
-		}
+	b, _ := os.ReadFile("/proc/self/mountinfo")
+	rows := parseMountinfo(string(b))
+	devs := make([]string, len(rows))
+	for i, r := range rows {
 		var st syscall.Stat_t
-		if syscall.Stat(f[0], &st) != nil {
+		if strings.HasPrefix(r.Source, "/dev/") && syscall.Stat(r.Source, &st) == nil {
+			devs[i] = fmt.Sprintf("%d:%d", (st.Rdev>>8)&0xfff, (st.Rdev&0xff)|((st.Rdev>>12)&0xfff00))
+		}
+	}
+	for i, r := range rows {
+		d := devs[i]
+		if d == "" {
 			continue
 		}
-		d := fmt.Sprintf("%d:%d", (st.Rdev>>8)&0xfff, (st.Rdev&0xff)|((st.Rdev>>12)&0xfff00))
 		if _, isMap := devOf[d]; isMap {
 			continue
 		}
@@ -331,12 +361,26 @@ func planStorage(keep []string) (*storagePlan, error) {
 			if stays(l) {
 				continue
 			}
-			if f[1] == "/" {
-				return nil, fmt.Errorf("the root filesystem sits straight on %s, not on a mapping: it cannot be re-pointed", f[0])
+			if r.Dir == "/" {
+				return nil, fmt.Errorf("the root filesystem sits straight on %s, not on a mapping: it cannot be re-pointed", r.Source)
 			}
 			p.leaves[d] = l
 		}
-		p.mounts = append(p.mounts, plainMount{d, f[1], f[2], strings.HasPrefix(f[3], "ro,") || f[3] == "ro"})
+		if strings.ContainsAny(r.Dir, "\n") {
+			return nil, fmt.Errorf("a filesystem on %s is mounted on a path with a line break in it; unmount it, or move the VM powered off; nothing was frozen", r.Source)
+		}
+		m := plainMount{Was: d, Dir: r.Dir, Type: r.Type, ReadOnly: r.Flags&msRdonly != 0, Flags: r.Flags, Data: r.Data}
+		src, ok := bindSource(rows, devs, i)
+		if !ok {
+			return nil, fmt.Errorf("%s shows part of the filesystem on %s, which is mounted whole nowhere before it, so it could not be bound again after the move; "+
+				"unmount %s for the move, or move the VM powered off; nothing was frozen", r.Dir, r.Source, r.Dir)
+		}
+		m.Bind = src
+		if len(m.Data) > maxMountData {
+			fmt.Printf("storage: %s has %d bytes of mount options, more than the frozen part keeps; it goes back with its flags only\n", r.Dir, len(m.Data))
+			m.Data = ""
+		}
+		p.mounts = append(p.mounts, m)
 	}
 	if b, _ := os.ReadFile("/proc/swaps"); len(b) > 0 {
 		for _, line := range strings.Split(string(b), "\n")[1:] {
@@ -420,6 +464,11 @@ func (l *leaf) find() string {
 // filesystems go on, and puts the plain mounts back. Used on arrival and on undo.
 func (p *storagePlan) release() error {
 	now := map[string]string{}
+	if !p.letGone {
+		for was := range p.leaves {
+			now[was] = was // nothing was let go of: it is where it was
+		}
+	}
 	for tries := 0; ; tries++ {
 		missing := ""
 		for was, l := range p.leaves {
@@ -471,16 +520,45 @@ func (p *storagePlan) release() error {
 		if err != nil {
 			return fmt.Errorf("mounting %s again: %w", m.Dir, err)
 		}
-		var fl uintptr
-		if m.ReadOnly {
-			fl = syscall.MS_RDONLY
-		}
-		if err := syscall.Mount("/dev/"+filepath.Base(b), m.Dir, m.Type, fl, ""); err == syscall.EBUSY {
+		said, err := m.mountAgain("/dev/" + filepath.Base(b))
+		if err == syscall.EBUSY {
 			continue // it never left, or is already back
 		} else if err != nil {
 			return fmt.Errorf("mounting %s again from %s: %w", m.Dir, filepath.Base(b), err)
 		}
-		out("storage: " + m.Dir + " mounted again from " + filepath.Base(b) + "\n")
+		out("storage: " + said + "\n")
 	}
 	return nil
+}
+
+// mountAgain mounts m from dev the way it was mounted: its flags and its
+// filesystem's options, or bound from its source when it showed part of a
+// filesystem. The same steps as core.c's release, for this process's own way
+// back. Options this kernel refuses are left out, and the sentence says so.
+func (m plainMount) mountAgain(dev string) (string, error) {
+	fl := m.Flags
+	if fl == 0 && m.ReadOnly {
+		fl = msRdonly
+	}
+	if m.Bind != "" {
+		if err := syscall.Mount(m.Bind, m.Dir, "", msBind, ""); err != nil {
+			return "", err
+		}
+		if fl != 0 {
+			if err := syscall.Mount("", m.Dir, "", msRemount|msBind|fl, ""); err != nil {
+				return m.Dir + " bound again from " + m.Bind + ", without its own flags: " + err.Error(), nil
+			}
+		}
+		return m.Dir + " bound again from " + m.Bind, nil
+	}
+	err := syscall.Mount(dev, m.Dir, m.Type, fl, m.Data)
+	if err == syscall.EINVAL && m.Data != "" {
+		if err = syscall.Mount(dev, m.Dir, m.Type, fl, ""); err == nil {
+			return m.Dir + " mounted again from " + filepath.Base(dev) + " without its own options (" + m.Data + "): this kernel refused them", nil
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	return m.Dir + " mounted again from " + filepath.Base(dev), nil
 }

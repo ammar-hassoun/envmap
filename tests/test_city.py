@@ -199,8 +199,9 @@ def test_script(got: dict) -> None:
     check("it sends one request, a read of the city, and nothing else",
           src.count("fetch(") == 1 and "fetch(stage.getAttribute('data-json')" in src and "POST" not in src
           and "method:" not in src and "XMLHttpRequest" not in src and "sendBeacon" not in src)
-    check("a door leads into that cluster's own view, marked as come from the street",
-          "location.href = '/clusters/3d?project=' + encodeURIComponent(L.b.pid) + '&cluster=' + encodeURIComponent(L.cid) + '&from=city';" in src)
+    check("a door leads into that cluster's own view, marked as come from the street (a CI system's into its pipeline hall)",
+          "location.href = L.ci ? '/pipelines/3d?conn=' + encodeURIComponent(L.b.id) + '&from=city'" in src
+          and ": '/clusters/3d?project=' + encodeURIComponent(L.b.pid) + '&cluster=' + encodeURIComponent(L.cid) + '&from=city';" in src)
     check("walking in at the door is going in, and so is E",
           "if (dz > 0 && Math.abs(dx) < 1.0 && vz < -0.5 && you.moving) { enter(L); return; }" in src
           and "else if ((k === 'e' || k === 'f' || k === 'Enter') && !e.repeat && near && !chat) enter(near);" in src)
@@ -218,7 +219,8 @@ def test_script(got: dict) -> None:
           "{ own: L, accent: c, far: ROOFS_FAR, size: 13, scale: 0.5, min: 12, solid: true }" in src
           and "size = Math.max(o.min || 0, (o.size || 12) * k);" in src and "if (o.solid) { g.globalAlpha = 1; g.fillStyle = 'rgba(5,7,11,.95)';" in src)
     check("a building's figures are on the card at its door, not hung over the pods speaking there",
-          "if (beside && !trip && !going) card(beside.b, near === beside, W, H);" in src and "K.ink('KUBERNETES CLUSTER'," in src
+          "if (beside && !trip && !going) card(beside.b, near === beside, W, H);" in src
+          and "K.ink(b.kind === 'ci' ? 'PIPELINES · ' + String(b.provider || '').toUpperCase() : 'KUBERNETES CLUSTER'," in src
           and "L.dz + 0.6, lines" not in src and "if (!m.well && !crowdSay) {" in src)
     check("the crowd speaks only for pods the portal named, and nobody stands outside a silent building",
           "if (b.state === 'bad') b.problems.slice(0, CROWD).forEach(" in src and "else if (b.state === 'ok') L.crowd.push(" in src)

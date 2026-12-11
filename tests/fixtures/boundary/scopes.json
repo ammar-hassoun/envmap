@@ -1,0 +1,8 @@
+{
+  "status_code": 200,
+  "items": [
+    {"id": "o_acme00001", "scope_id": "global", "type": "org", "name": "acme-commerce"},
+    {"id": "p_shop0001", "scope_id": "o_acme00001", "type": "project", "name": "shop-prod"},
+    {"id": "p_lab00001", "scope_id": "o_acme00001", "type": "project", "name": "lab"}
+  ]
+}

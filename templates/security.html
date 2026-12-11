@@ -18,6 +18,26 @@
 {% endblock %}
 {% block content %}
 
+{% macro hygiene_card(h) %}
+{# The repository hygiene check lives on the GitOps repos page (it reads those
+   checkouts and its Seal is the values window's); this is its count where
+   people look for findings. #}
+<a class="hub-card" href="/repos/hygiene" style="align-items:flex-start;margin-top:14px;">
+  <div class="flag">{{ glyph('shield-check', 26) }}</div>
+  <div style="min-width:0;flex:1;">
+    <div class="htitle">Repository hygiene</div>
+    <div class="hmeta">plaintext secrets and unpinned GitHub Actions in the GitOps
+      repositories · {{ h.repos }} checkout{{ 's' if h.repos != 1 }} · read here, nothing uploaded</div>
+    <div style="margin-top:10px;">
+      {% if h.secrets %}<span class="sv sv-high">{{ h.secrets }}<i>secret{{ 's' if h.secrets != 1 }}</i></span>{% endif %}
+      {% if h.actions %}<span class="sv sv-medium">{{ h.actions }}<i>unpinned</i></span>{% endif %}
+      {% if not h.total %}<span class="sv sv-clean">{{ 'still scanning' if h.pending else 'nothing found' }}</span>{% endif %}
+    </div>
+  </div>
+  <div class="arrow">→</div>
+</a>
+{% endmacro %}
+
 {% if not conns %}
 <div class="empty">
   <div class="big">{{ glyph("shield", 40) }}</div>
@@ -26,6 +46,7 @@
      scan and open finding will be listed here.</p>
   <a class="btn" href="/settings/security">Connect a platform</a>
 </div>
+{% if hyg %}<div style="max-width:640px;margin:0 auto;">{{ hygiene_card(hyg) }}</div>{% endif %}
 {% else %}
 
 {% macro sevchips(t) %}
@@ -137,6 +158,8 @@
   </a>
   {% endfor %}
 </div>
+
+{% if hyg %}<div class="hub-grid" style="grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));">{{ hygiene_card(hyg) }}</div>{% endif %}
 
 {% set idle = providers.keys()|reject('in', present)|list %}
 {% if idle %}

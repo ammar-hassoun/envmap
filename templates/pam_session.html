@@ -70,6 +70,8 @@
       {% elif s.status == 'interrupted' %}<span class="sv sv-medium"
         title="The portal stopped while this session was open. The recording holds everything up to that moment and was checksummed when it was filed, on restart.">interrupted</span>{% endif %}
       {% if s.source == 'ansible' %}<span class="muted">recorded via Ansible</span>{% endif %}
+      {% if s.agent_id %}<span title="one command run by an AI agent through pam_exec"><span class="badge">agent</span>
+        <b>{{ s.agent_name }}</b> · owner {{ s.who }}</span>{% endif %}
       {% if integ.state == 'verified' %}
       <span style="color:var(--ok);" title="the recording on disk matches the SHA-256 taken when the session ended">✓ recording verified</span>
       {% elif integ.state == 'tampered' %}

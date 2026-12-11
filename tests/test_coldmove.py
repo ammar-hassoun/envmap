@@ -48,7 +48,7 @@ from fastapi.testclient import TestClient                      # noqa: E402
 from _fake_cold import ColdEsxi, ColdLab, ColdPve, ColdShell, role_of   # noqa: E402
 from _fake_esxi import free_licence                            # noqa: E402
 from _fake_esxshell import SshWorld, parse_vmx                 # noqa: E402
-from app import auth, coldmove, coldside, db, env, rbac, store, vmmove   # noqa: E402
+from app import auth, coldmove, coldside, db, env, esxshell, moveiso, moveside, rbac, store, vmmove   # noqa: E402
 from app import main as portal                                # noqa: E402
 
 bad = 0
@@ -163,12 +163,15 @@ def main() -> int:
         cea, ceb = {**base, "name": "esx-a", "base_url": ea.url}, {**base, "name": "esx-b", "base_url": eb.url}
         cfa = {**base, "name": "free-a", "base_url": fa.url}
         cfb = {**base, "name": "free-b", "base_url": fb.url.replace("127.0.0.1", "localhost")}
-        for c in (cp, cea, ceb, cfa, cfb):
+        # another Proxmox cluster, which the stand-in also serves: between two
+        # nodes of ONE cluster Proxmox migrates the VM itself (test_pvemigrate)
+        cq = {**cp, "name": "lab-pve-other"}
+        for c in (cp, cq, cea, ceb, cfa, cfb):
             c["id"] = store.add_virt("", dict(c))
         _user("mover@example.com", ["virt", "virt_admin"])
         _user("looker@example.com", ["virt"])
         admin, looker = _client("mover@example.com"), _client("looker@example.com")
-        pp = {"c": cp["id"], "vm": "101", "node": "pve-01", "to": cp["id"], "dst_node": "pve-02",
+        pp = {"c": cp["id"], "vm": "101", "node": "pve-01", "to": cq["id"], "dst_node": "pve-02",
               "storage": "local-lvm", "iso_storage": "local", "net0": "vmbr0"}
 
         def pve_untouched(what: str) -> None:
@@ -206,8 +209,17 @@ def main() -> int:
         pve.guests[101]["status"] = "paused"
         plan = admin.post("/virt/move/check", json=pp).json()["plan"]
         check(f"a VM that is neither running nor off is neither kind of move ({plan['problems']})",
-              not plan["ok"] and any("resume it, or power it off" in p for p in plan["problems"]))
+              not plan["ok"] and any("is paused: resume it, or power it off" in p for p in plan["problems"]))
+        # F113: Proxmox says "running" for a paused VM; its agent cannot answer, and nothing says to install one
+        check(f"…and it is not taken for a running VM whose guest agent is missing ({plan['problems']})",
+              not any("agent" in p.lower() for p in plan["problems"]))
         pve.guests[101]["status"] = "stopped"
+        pve.guests[101]["config"]["lock"] = "suspended"
+        plan = admin.post("/virt/move/check", json=pp).json()["plan"]
+        check(f"a VM suspended to disk is told how to come back, not to wait for a lock ({plan['problems']})",
+              not plan["ok"] and any("suspended to disk" in p and "start it to resume" in p for p in plan["problems"])
+              and not any("locked" in p for p in plan["problems"]))
+        del pve.guests[101]["config"]["lock"]
         for key, value, word in (("template", 1, "template"), ("tpmstate0", "local-lvm:vm-101-disk-9,size=4M", "TPM"),
                                  ("lock", "backup", "locked")):
             pve.guests[101]["config"][key] = value
@@ -230,6 +242,13 @@ def main() -> int:
         check(f"a disk's place in a helper is written down: on ESXi a target, skipping the controller's own ({[x['t'] for x in on_esxi]})",
               [x["t"] for x in on_esxi] == [0, 1, 2, 3, 4, 5, 6, 8, 9] and all(x["l"] == 0 for x in on_esxi))
         check("on Proxmox a unit", [(x["t"], x["l"]) for x in on_pve] == [(0, 0), (0, 1), (0, 2)])
+        # VMware names a Windows by the release it followed (10 December 2026: Server 2025 was given win10)
+        got = {g: coldside.pve_ostype(g) for g in ("windows2022srvNext_64Guest", "windows2019srvNext_64Guest",
+                                                   "windows2019srv_64Guest", "windows9Server64Guest",
+                                                   "windows8Server64Guest", "windows7Server64Guest",
+                                                   "rhel9_64Guest", "otherLinux64Guest", "otherGuest64")}
+        check(f"a Windows VM gets Proxmox's OS type for its release ({got})",
+              list(got.values()) == ["win11", "win11", "win10", "win10", "win8", "win7", "l26", "l26", "other"])
         try:
             coldside.slots("esxi", [10] * 16)
             check("more disks than a helper holds are refused", False)
@@ -301,6 +320,31 @@ def main() -> int:
               job.get("state") == "undone" and "was started" in said(job))
         pve.tasks = {u: t for u, t in pve.tasks.items() if not (t["type"] == "qmstart" and t["id"] == "101")}
         pve_untouched("the VM was started meanwhile")
+        # the node's clock is its own (F51, 10 December 2026: a node 69 minutes
+        # ahead threw a good copy away). An hour behind, a start during the
+        # copy is still caught; an hour ahead, a start before the move is not
+        # taken for one during it
+        pve.skew = -3600
+        lab = new_lab(copy_s=1.2)
+        jid = start(admin, pp)
+        up(jid, lab)
+        pve.upid("pve-01", "qmstart", 101)
+        job = wait_end(jid)
+        check(f"a node an hour behind: a start during the copy is still caught ({said(job)[-200:]})",
+              job.get("state") == "undone" and "was started" in said(job))
+        pve.tasks = {u: t for u, t in pve.tasks.items() if not (t["type"] == "qmstart" and t["id"] == "101")}
+        pve_untouched("a node an hour behind")
+        pve.skew = 3600
+        pve.upid("pve-01", "qmstart", 101)          # started and shut down before the move
+        lab = new_lab(copy_s=1.2)
+        job = wait_end(start(admin, pp))
+        check(f"a node an hour ahead: a start before the move does not throw the copy away ({said(job)[-200:]})",
+              job.get("state") == "done" and "was started" not in said(job))
+        pve.skew = 0
+        pve.tasks = {u: t for u, t in pve.tasks.items() if not (t["type"] == "qmstart" and t["id"] == "101")}
+        moved_id = max(i for i, g in pve.guests.items() if g["config"].get("name") == "test-vm-07")
+        del pve.guests[moved_id]
+        pve.guests[101]["config"] = copy.deepcopy(cfg0)
 
         lab = new_lab(copy_s=30.0)
         jid = start(admin, pp)
@@ -458,7 +502,12 @@ def main() -> int:
         ep = {"c": cea["id"], "vm": "4", "node": "", "to": cp["id"], "dst_node": "pve-02",
               "storage": "local-lvm", "iso_storage": "local", "net0": "vmbr0"}
         src_disk = "[datastore1] old-builder/old-builder.vmdk"
+        # F137 (GF71b, 11 December 2026): a card set not to connect at power-on
+        # came out of a move connected, on a network of the estate
+        next(d for d in ea.vms["4"]["devices"] if d["type"] == "VirtualVmxnet3")["start_connected"] = False
         plan = admin.post("/virt/move/check", json=ep).json().get("plan") or {}
+        check(f"F137: the check says the card is kept off its network ({plan.get('notes')})",
+              any(n.startswith("card 1 (") and "not connected on the old VM at power-on" in n for n in plan.get("notes", [])))
         check(f"a powered-off ESXi VM can be moved to Proxmox, with no sign-in asked for ({plan.get('problems')})",
               plan.get("ok") and plan.get("mode") == "off" and plan["src"]["signin"] == "")
         check("the check says which device types the new VM gets", any("paravirtual SCSI" in n for n in plan.get("notes", [])))
@@ -486,6 +535,33 @@ def main() -> int:
         check(f"the new Proxmox VM has the device types the system already drives ({ncfg.get('scsihw')}, {ncfg.get('net0')})",
               ncfg.get("scsihw") == "pvscsi" and ncfg.get("net0", "").startswith("vmxnet3=") and ncfg.get("bios") == "ovmf"
               and ncfg.get("scsi0", "").startswith(f"local-lvm:vm-{new}-disk-"))
+        check(f"F137: the card set not to connect at power-on has its link down on Proxmox ({ncfg.get('net0')})",
+              ncfg.get("net0", "").endswith(",link_down=1"))
+        check(f"…and the guest agent's port, as a running move gives it ({ncfg.get('agent')}, {ncfg.get('ostype')})",
+              str(ncfg.get("agent")) == "1" and ncfg.get("ostype", "").startswith("l"))
+        sbs = coldside.pve_like_esxi({**dict(ea.vms["4"].get("facts") or {}), "cpus": 2, "cores": 1, "memory_mb": 2048,
+                                      "firmware": "efi", "secure_boot": True, "guest_id": "rhel8_64Guest", "disks": [],
+                                      "nics": []}, name="s", storage="local-lvm", nets=[])[0]
+        check(f"ESXi to Proxmox, powered off: Secure Boot kept, the standard keys in its EFI store "
+              f"({sbs.get('efidisk0')}; this one: {ncfg.get('efidisk0')})",
+              "pre-enrolled-keys=1" in sbs.get("efidisk0", "")
+              and "pre-enrolled-keys=0" in ncfg.get("efidisk0", "") and not ea.vms["4"].get("secure_boot"))
+        ea.vms["4"]["secure_boot"] = True
+        try:
+            ef = moveside.Esxi(next(c for c in store.all_virt() if c["id"] == cea["id"]), "4").facts()
+        finally:
+            ea.vms["4"]["secure_boot"] = False
+        check(f"…and ESXi's own Secure Boot setting is what the move reads ({ef.get('secure_boot')})",
+              ef.get("secure_boot") is True)
+        # F123: the UUID the system read on ESXi is the one it reads on Proxmox
+        check(f"ESXi to Proxmox, powered off: the system's UUID kept ({ncfg.get('smbios1')}, {ea.vms['4'].get('uuid')})",
+              ncfg.get("smbios1") == f"uuid={moveside.vmware_uuid(ea.vms['4']['uuid'])}"
+              and ef.get("uuid") == moveside.vmware_uuid(ea.vms["4"]["uuid"]))
+        wspec = coldside.pve_like_esxi({**dict(ea.vms["4"].get("facts") or {}), "cpus": 2, "cores": 1, "memory_mb": 2048,
+                                        "firmware": "bios", "guest_id": "windows2022srvNext_64Guest", "disks": [],
+                                        "nics": []}, name="w", storage="local-lvm", nets=[])[0]
+        check(f"…but not for Windows, which has no driver for it ({wspec.get('agent')}, {wspec.get('ostype')})",
+              "agent" not in wspec and not wspec.get("ostype", "").startswith("l"))
         check(f"the old ESXi VM is renamed and its card will not connect ({ea.vms['4']['name']})",
               re.match(r"^old-builder-left-\d{8}$", ea.vms["4"]["name"])
               and not any(d.get("connected") or d.get("start_connected", False) for d in ea.vms["4"]["devices"] if d["type"] == "VirtualVmxnet3"))
@@ -497,14 +573,30 @@ def main() -> int:
         pve.guests[110] = {"node": "pve-01", "kind": "qemu", "status": "stopped", "snapshots": [],
                            "config": {"name": "cold-02", "cores": 2, "sockets": 1, "memory": 2048, "ostype": "l26",
                                       "scsihw": "virtio-scsi-single", "scsi0": "local-lvm:vm-110-disk-0,size=20G",
-                                      "net0": "virtio=BC:24:11:0A:00:10,bridge=vmbr0"}}
+                                      # F137: a card whose link is down
+                                      "net0": "virtio=BC:24:11:0A:00:10,bridge=vmbr0,link_down=1",
+                                      # Secure Boot on (F121): Proxmox's EFI store with the standard keys
+                                      "bios": "ovmf", "smbios1": "uuid=7c2a9e41-5b3d-4f6a-8e1c-2d9b0a7f3e15",
+                                      "efidisk0": "local-lvm:vm-110-disk-1,efitype=4m,ms-cert=2023k,pre-enrolled-keys=1,size=4M"}}
         pve.volumes["local-lvm:vm-110-disk-0"] = 110
+        pve.volumes["local-lvm:vm-110-disk-1"] = 110
         pe = {"c": cp["id"], "vm": "110", "node": "pve-01", "to": ceb["id"], "dst_node": "",
               "storage": "datastore1", "net0": "VM Network"}
         plan = admin.post("/virt/move/check", json=pe).json().get("plan") or {}
         check(f"a powered-off Proxmox VM can be moved to ESXi ({plan.get('problems')})", plan.get("ok"))
-        check("and the check is honest about what the system needs to start there",
-              any("no VirtIO devices" in n and "pvscsi" in n for n in plan.get("notes", [])))
+        check(f"the check says Secure Boot stays on ({plan.get('notes')})",
+              any(n.startswith("Secure Boot: on for this VM, and on for the new one") for n in plan.get("notes", [])))
+        # F115 (openSUSE Leap 15.6, 10 December 2026): moved powered off onto paravirtual
+        # SCSI it never started, its image built by dracut carrying no VMware driver;
+        # put on SATA, the kind its old machine had, it started in 45 seconds
+        check(f"and the check is honest about what the system needs to start there ({plan.get('notes')})",
+              any("no VirtIO devices" in n and "cannot be read while it is off" in n and "IDE (ata_piix)" in n
+                  for n in plan.get("notes", [])))
+        check(f"an i440fx machine's system goes on IDE, its machine's own kind ({plan.get('src', {}).get('disk_bus')})",
+              plan.get("src", {}).get("disk_bus") == "ide")
+        # F116: a powered-off copy is started as it is, nothing is re-pointed
+        check("a powered-off move does not claim its storage is re-pointed on arrival",
+              not any("re-pointed" in n for n in plan.get("notes", [])))
         gone = len(pve.gone)
         jid = start(admin, pe)
         up(jid, lab)
@@ -524,7 +616,118 @@ def main() -> int:
               and [d["mac"] for d in vm["devices"] if d["type"] == "VirtualVmxnet3"] == ["bc:24:11:0a:00:10"])
         check(f"its disk is still there after its helper was removed ({eb.gone})",
               not eb.gone and nfile.split("] ", 1)[1] in eb.files["datastore1"] and not pve.gone[gone:])
+        check(f"F137: the card whose link was down does not connect at power-on on ESXi "
+              f"({[d.get('start_connected') for d in vm.get('devices', []) if d['type'] == 'VirtualVmxnet3']})",
+              [d.get("start_connected") for d in vm.get("devices", []) if d["type"] == "VirtualVmxnet3"] == [False])
         check("the old Proxmox VM is kept and renamed", re.match(r"^cold-02-left-\d{8}$", pve.guests[110]["config"]["name"]))
+        # F121 (a real one, 11 December 2026: AlmaLinux 8.9 started on ESXi with it on, lockdown back to integrity)
+        check(f"Secure Boot on for the old VM, on for the new one ({vm.get('firmware')}, {vm.get('secure_boot')})",
+              vm.get("firmware") == "efi" and vm.get("secure_boot") is True)
+        check(f"Proxmox to ESXi, powered off: the system's UUID kept, in vSphere's form ({vm.get('uuid')})",
+              vm.get("uuid") == moveside.vmware_uuid("7c2a9e41-5b3d-4f6a-8e1c-2d9b0a7f3e15"))
+        ctrls = {d["key"]: d["type"] for d in vm.get("devices", []) if d["type"].endswith("Controller")}
+        disks = [ctrls.get(d["controller"]) for d in vm.get("devices", []) if d["type"] == "VirtualDisk"]
+        check(f"its disk is on IDE, whose driver its start-up image carries, not paravirtual SCSI ({disks})",
+              disks == ["VirtualIDEController"] and "ParaVirtualSCSIController" not in ctrls.values())
+        # a q35 machine has SATA for its CD: that is where its disks go
+        q35 = {"flavor": "proxmox", "config": {"ostype": "l26", "machine": "q35", "scsi0": "x"}, "disks": [{}]}
+        check(f"a q35 machine's system goes on SATA ({moveside.pve_safe_bus(q35)})", moveside.pve_safe_bus(q35) == "sata"
+              and moveside.esxi_from_pve({**q35, "disk_bus": "sata"})["disk"] == "sata")
+        check("five disks do not fit IDE: SATA", moveside.pve_safe_bus({**q35, "config": {"ostype": "l26"},
+                                                                         "disks": [{}] * 5}) == "sata")
+        plan = admin.post("/virt/move/check", json={**pe, "vm": "110", "disk_bus": "pvscsi"}).json().get("plan") or {}
+        check(f"paravirtual SCSI when the person chooses it, and the note says what that needs ({plan.get('notes')})",
+              plan.get("src", {}).get("disk_bus") == "pvscsi"
+              and any("as chosen" in n and "vmw_pvscsi" in n for n in plan.get("notes", [])))
+
+        # ── 6c. a Windows across hypervisors (10 December 2026) ─
+        # from Proxmox it gets on ESXi what Windows drives with its own drivers,
+        # and the new host's helper is told its cards and its disk driver
+        lab = new_lab()
+        lab.note = {"take": "Windows: its disk driver (storahci) now starts with Windows, so it finds its disk"}
+        isos: list = []
+        real_iso = moveiso.receiver_iso
+        moveiso.receiver_iso = lambda s: (isos.append(copy.deepcopy(s)), real_iso(s))[1]
+        try:
+            pve.guests[112] = copy.deepcopy(pve.guests[110])
+            pve.guests[112]["config"].update(name="win-02", ostype="win10", scsi0="local-lvm:vm-112-disk-0,size=20G",
+                                             net0="virtio=BC:24:11:0A:00:12,bridge=vmbr0",
+                                             net1="e1000=BC:24:11:0A:00:13,bridge=vmbr0")
+            pve.guests[112]["config"].pop("onboot", None)
+            pve.volumes["local-lvm:vm-112-disk-0"] = 112
+            pw = {**pe, "vm": "112", "net1": "VM Network"}
+            plan = admin.post("/virt/move/check", json=pw).json().get("plan") or {}
+            notes = " ".join(plan.get("notes", []))
+            check(f"a powered-off Windows from Proxmox can be moved to ESXi, and is not told to install VMware Tools first ({plan.get('problems')})",
+                  plan.get("ok") and "SATA and E1000e" in notes and "VMware Tools' drivers" not in notes)
+            check("the check says what is left for Windows at its first start, and when it cannot be",
+                  "one-time start-up script" in notes and "hibernated" in notes and "BitLocker" in notes
+                  and "shut down from Windows" in notes and "powered off from its host" in notes)
+            job = wait_end(start(admin, pw))
+            check(f"it ends done ({job.get('state')}: {said(job)[-300:]})", job.get("state") == "done")
+            vm = next((v for v in eb.vms.values() if v["name"] == "win-02"), {})
+            ctrls = {d["key"]: d["type"] for d in vm.get("devices", []) if d["type"].endswith("Controller")}
+            disks = [ctrls.get(d["controller"]) for d in vm.get("devices", []) if d["type"] == "VirtualDisk"]
+            cds = [ctrls.get(d["controller"]) for d in vm.get("devices", []) if d["type"] == "VirtualCdrom"]
+            cards = [(d["type"], d["mac"]) for d in vm.get("devices", []) if d["type"].startswith("VirtualE") or d["type"] == "VirtualVmxnet3"]
+            check(f"its disk is on SATA, which Windows drives itself, not on VMware's paravirtual SCSI ({disks}, CD {cds})",
+                  disks == ["VirtualAHCIController"] and cds == ["VirtualAHCIController"] and "ParaVirtualSCSIController" not in ctrls.values())
+            check(f"its cards are E1000e with their own addresses ({cards})",
+                  cards == [("VirtualE1000e", "bc:24:11:0a:00:12"), ("VirtualE1000e", "bc:24:11:0a:00:13")])
+            check(f"and it is a Windows to ESXi ({vm.get('guestId')})", vm.get("guestId") == "windows2019srv_64Guest")
+            take = next((x for x in isos if x.get("role") == "take"), {})
+            give = next((x for x in isos if x.get("role") == "give"), {})
+            check(f"the new host's helper is told each card's address and Proxmox's slot for it ({take.get('windows')})",
+                  take.get("windows") == [{"mac": "bc:24:11:0a:00:12", "slot": 18}, {"mac": "bc:24:11:0a:00:13", "slot": 19}])
+            check(f"and that Windows' SATA driver must start with it ({take.get('winboot')})", take.get("winboot") == ["storahci"])
+            check("the helper on the old host is told none of it: it only reads",
+                  give and "windows" not in give and "winboot" not in give)
+            check("what the helper did for Windows is in the move's log", "storahci) now starts with Windows" in said(job))
+            # a Linux VM from Proxmox keeps VMware's paravirtual devices, and its helper is told nothing of Windows
+            isos.clear()
+            facts = {"flavor": "proxmox", "config": {"ostype": "l26"}, "disks": [{}], "nics": [{"key": "net0", "mac": "bc:24:11:00:00:01"}]}
+            check("a Linux from Proxmox, running: paravirtual SCSI and VMXNET3, as before",
+                  moveside.esxi_from_pve(facts) == {"guest": "otherLinux64Guest", "disk": "pvscsi", "nic": "VirtualVmxnet3", "places": [(0, 0)]})
+            check("and on IDE when its move says so", moveside.esxi_from_pve({**facts, "disk_bus": "ide"}) ==
+                  {"guest": "otherLinux64Guest", "disk": "ide", "nic": "VirtualVmxnet3", "places": [(0, 0)]})
+            check("and nothing for its helper", coldside.windows_take("esxi", facts) == {})
+            # the oldest Windows: IDE and E1000; Windows 7: SATA and E1000
+            old_w = {**facts, "config": {"ostype": "w2k3"}, "disks": [{}, {}, {}]}
+            got = moveside.esxi_from_pve(old_w)
+            check(f"Windows Server 2003 starts from IDE, which it drives ({got})",
+                  got["disk"] == "ide" and got["nic"] == "VirtualE1000" and got["places"] == [(0, 0), (0, 1), (1, 0)])
+            got = moveside.esxi_from_pve({**facts, "config": {"ostype": "win7"}})
+            check(f"Windows 7 and 2008 R2: SATA and E1000, which they drive ({got})", got["disk"] == "sata" and got["nic"] == "VirtualE1000")
+            try:
+                moveside.esxi_from_pve({**old_w, "disks": [{}] * 5})
+                check("five disks for an IDE Windows are refused", False)
+            except Exception as e:                            # noqa: BLE001
+                check(f"five disks for an IDE Windows are refused, with what to do ({e})", "holds 4" in str(e) and "detach" in str(e))
+            # the shell road writes the same into its settings file
+            text, _ = esxshell.vmx_text({**pve.guests[112], "flavor": "proxmox", "config": {"ostype": "win10"}, "cpus": 2,
+                                         "cores": 2, "memory_mb": 2048, "firmware": "bios", "disks": [{"bytes": 1 << 30}],
+                                         "nics": [{"key": "net0", "mac": "bc:24:11:0a:00:12", "model": "virtio"}]},
+                                        name="win-02", stem="win-02", nets=[{"network": "VM Network"}], transfer=None,
+                                        iso_file=None, hw="19")
+            vmx = parse_vmx(text)
+            check(f"on the shell road too: SATA, E1000e, a Windows guest type ({vmx.get('guestOS')}, {vmx.get('ethernet0.virtualDev')})",
+                  vmx.get("sata0:0.fileName") == "win-02.vmdk" and "scsi0.present" not in vmx
+                  and vmx.get("ethernet0.virtualDev") == "e1000e" and vmx.get("guestOS") == "windows2019srv-64"
+                  and vmx.get("sata0:29.present") == "TRUE")
+            # from ESXi: the names VMware gave its cards; SATA on Proxmox for a disk on LSI Logic
+            ew = {"flavor": "esxi", "guest_id": "windows2019srvNext_64Guest", "firmware": "efi",
+                  "disks": [{"ctrl": "VirtualLsiLogicSASController"}],
+                  "nics": [{"key": 4000, "mac": "00:0C:29:F8:2C:10"}, {"key": 4001, "mac": "00:0c:29:f8:2c:1a"}, {"key": 4100, "mac": "00:50:56:00:00:01"}]}
+            got = coldside.windows_take("proxmox", ew)
+            check(f"ESXi to Proxmox: VMware's name for each card, and the SATA driver for a disk that leaves LSI Logic ({got})",
+                  got == {"windows": [{"mac": "00:0c:29:f8:2c:10", "name": "Ethernet0"}, {"mac": "00:0c:29:f8:2c:1a", "name": "Ethernet1"},
+                                      {"mac": "00:50:56:00:00:01"}], "winboot": ["storahci"]})
+            got = coldside.windows_take("proxmox", {**ew, "disks": [{"ctrl": "ParaVirtualSCSIController"}]})
+            check(f"a disk that stays on paravirtual SCSI needs no other driver ({got})", "winboot" not in got and got.get("windows"))
+            check("between two ESXi hosts Windows keeps its devices: nothing to leave it",
+                  coldside.windows_take("esxi", ew) == {})
+        finally:
+            moveiso.receiver_iso = real_iso
 
         # ── 3b. the same rule on ESXi, at the end of a good copy ─
         lab = new_lab()
@@ -645,7 +848,7 @@ def main() -> int:
         # what the first real ESXi hosts taught (28 November 2026): a new VM gets ESXi 8's newer
         # motherboard layout unless it is asked for the VM's own, and then, at its first power-on,
         # every device sits somewhere else
-        from app import moveside
+        # moveside is imported at the top
         moved_vm = next((k for k, vm in eb.vms.items() if vm["name"] == "spare-01"), "")
         new_side = moveside.Esxi(next(c for c in store.all_virt() if c["id"] == ceb["id"]), moved_vm)
         new_side.start()

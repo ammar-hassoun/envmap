@@ -58,7 +58,7 @@ os.environ["PORTAL_ENVMOVE_DIR"] = str(PARTS)
 from fastapi.testclient import TestClient                      # noqa: E402
 
 from _fake_esxi import FakeEsxi, free_licence                  # noqa: E402
-from _fake_esxshell import EsxiShell, Guest, SshWorld          # noqa: E402
+from _fake_esxshell import DOOR_ID, DOOR_QUESTION, EsxiShell, Guest, SshWorld   # noqa: E402
 from app import auth, db, env, esxshell, moveside, pam, rbac, store, virt, vmmove   # noqa: E402
 from app import main as portal                                # noqa: E402
 
@@ -134,6 +134,17 @@ TR = {"dst_mac": "00:50:56:1a:2b:3c", "dst_net": "Transfer"}
 
 
 def test_text() -> None:
+    check("ESXi's door-lock question is read from `vim-cmd vmsvc/message` as ESXi 8.0.3 prints it (F136)",
+          esxshell.cd_lock_answer(DOOR_QUESTION) == (DOOR_ID, "0"))
+    check("its yes is found by its label, wherever it is listed",
+          esxshell.cd_lock_answer(DOOR_QUESTION.replace("0. button.yes (Yes)", "9. button.yes (Yes)")) == (DOOR_ID, "9"))
+    uuid_q = ("Virtual machine message _vmx1:\nThis virtual machine might have been moved or copied. ...\n"
+              "   0. button.uuid.cancel (Cancel)\n   1. button.uuid.movedTheVM (I _moved it)\n"
+              "   2. button.uuid.copiedTheVM (I _copied it) [default]\n")
+    check("no other question is answered: a moved-or-copied question, no message, or a yes with no door",
+          esxshell.cd_lock_answer(uuid_q) is None and esxshell.cd_lock_answer("No message.\n") is None
+          and esxshell.cd_lock_answer("Virtual machine message 5:\nDelete everything?\n   0. button.yes (Yes)\n") is None
+          and esxshell.cd_lock_answer("") is None)
     for api, vmx in (("rhel9_64Guest", "rhel9-64"), ("otherLinux64Guest", "otherlinux-64"), ("ubuntu64Guest", "ubuntu-64"),
                      ("almalinux_64Guest", "almalinux-64"), ("debian12_64Guest", "debian12-64"), ("rhel6Guest", "rhel6"),
                      ("vmwarePhoton64Guest", "vmware-photon-64"), ("", "otherlinux-64"), ('x" y', "otherlinux-64")):
@@ -153,6 +164,34 @@ def test_text() -> None:
     check("the hardware version of the source", v.get("virtualHW.version") == "19")
     check("processors, cores and memory", (v.get("numvcpus"), v.get("cpuid.coresPerSocket"), v.get("memSize")) == ("4", "2", "4096"))
     check("UEFI kept, Secure Boot off", v.get("firmware") == "efi" and v.get("uefi.secureBoot.enabled") == "FALSE")
+    # F129: disks on IDE go on the IDE controllers every VM has, at their places
+    ide = {**src, "disks": [{"key": 3000, "bytes": 16 * 1024 ** 3, "ctrl": "VirtualIDEController", "bus": 0,
+                             "ctrl_key": 200, "unit": 0},
+                            {"key": 3001, "bytes": 4 * 1024 ** 3, "ctrl": "VirtualIDEController", "bus": 1,
+                             "ctrl_key": 201, "unit": 1}]}
+    try:
+        t4, d4 = esxshell.vmx_text(ide, name="suse-01", stem="suse-01", nets=[{"network": "V12"}, {"network": "DB Network"}],
+                                   transfer=TR, iso_file="/vmfs/volumes/ds2/envmove/envmove-abc123.iso", hw="19")
+    except Exception as e:                                       # noqa: BLE001
+        t4, d4 = f"refused = {e}", []
+    v4 = {k: val.strip('"') for k, val in (ln.split(" = ", 1) for ln in t4.splitlines())}
+    check("disks on IDE: at ide0:0 and ide1:1, as on the VM, with no SCSI disk type",
+          v4.get("ide0:0.fileName") == "suse-01.vmdk" and v4.get("ide1:1.fileName") == "suse-01_1.vmdk"
+          and "ide0:0.deviceType" not in v4 and len(d4) == 2)
+    # F123: the UUID the system reads, in the VM file's own form, kept by the host
+    t3, _ = esxshell.vmx_text({**src, "uuid": "e0b44d56-6bad-13e1-9bd4-8061e22b2d39"}, name="db-01", stem="db-01",
+                              nets=[{"network": "V12"}, {"network": "DB Network"}], transfer=None, iso_file=None, hw="19")
+    v3 = {k: val.strip('"') for k, val in (ln.split(" = ", 1) for ln in t3.splitlines())}
+    check(f"the system's UUID kept ({v3.get('uuid.bios')}, {v3.get('uuid.action')})",
+          v3.get("uuid.bios") == "56 4d b4 e0 ad 6b e1 13-9b d4 80 61 e2 2b 2d 39" and v3.get("uuid.action") == "keep")
+    check("none read: the host makes one", v.get("uuid.action") == "create" and "uuid.bios" not in v)
+    # F121: powered off, Secure Boot as it was; with the receiver CD, off
+    for sbv, iso_f, want in ((True, None, "TRUE"), (True, "/vmfs/volumes/ds2/envmove/x.iso", "FALSE"), (False, None, "FALSE")):
+        t2, _ = esxshell.vmx_text({**src, "secure_boot": sbv}, name="db-01", stem="db-01",
+                                  nets=[{"network": "V12"}, {"network": "DB Network"}],
+                                  transfer=None if iso_f is None else TR, iso_file=iso_f, hw="19")
+        got = next((ln.split(" = ", 1)[1].strip('"') for ln in t2.splitlines() if ln.startswith("uefi.secureBoot.enabled")), "")
+        check(f"Secure Boot {sbv}, {'powered off' if iso_f is None else 'running'}: {want} ({got})", got == want)
     check("it starts from the CD before the disk, at every start", v.get("bios.bootOrder") == "cdrom,hdd")
     check("the controller in its slot", v.get("scsi0.virtualDev") == "pvscsi" and v.get("scsi0.pciSlotNumber") == "160")
     check("the SATA controller in its slot", v.get("sata0.present") == "TRUE" and v.get("sata0.pciSlotNumber") == "33")
@@ -249,6 +288,8 @@ def test_transport(world: SshWorld, a: EsxiShell, conn: dict) -> None:
     a.up = False
     code, out, err, new = esxshell.ssh("127.0.0.1", 22, "root", "lab-password", "vim-cmd vmsvc/getallvms", pin="t:first")
     check("a host that does not answer", code == 255 and "does not answer from EnvMap" in esxshell.why_not(err, 22))
+    check("a connection closed with nothing said is said in words (D6)",
+          "closed before SSH began" in esxshell.why_not("", 22) and "closed before" in esxshell.why_not("  \n", 22))
     a.up = True
     for host, user, why in (("-oProxyCommand=id", "root", "an option"), ("127.0.0.1", "-lroot", "an option as the user"),
                             ("127.0.0.1", "root;id", "a shell character"), ("169.254.169.254", "root", "the metadata address"),
@@ -340,6 +381,16 @@ def test_roads(free_conn: dict, paid_conn: dict, a: FakeEsxi, c: FakeEsxi) -> No
     src, dst = vmmove._sides(job)
     check("an IPv6 guest address comes back as the address and the port it was",
           src._guest() == ("fd00:20::10", 2222) and src.guest_address() == "[fd00:20::10]:2222")
+    vmmove._secrets[job["id"]] = {"user": "root", "password": "lab-guest", "host": "10.20.0.21:2222",
+                                  "who": "a@example.com"}
+    try:
+        src, dst = vmmove._sides(job)
+        check("the new VM's side has the system's own sign-in: the same system arrives there (M023a)",
+              (dst.user, dst.password) == ("root", "lab-guest"))
+        check("but not the old VM's address: the new VM's own tools must report the one it is reached at",
+              not dst.guest_fixed and not dst.guest_host)
+    finally:
+        vmmove._secrets.pop(job["id"], None)
     for text, want in (("[fd00:20::10]", ("fd00:20::10", 22)), ("fd00:20::10", ("fd00:20::10", 22)),
                        ("10.20.0.21", ("10.20.0.21", 22)), ("10.20.0.21:2022", ("10.20.0.21", 2022))):
         at = esxshell.EsxiShell(free_conn, "1", guest_host=text, guest_fixed=True)
@@ -355,6 +406,9 @@ def test_move(admin: TestClient, ca: dict, cb: dict, a: FakeEsxi, b: FakeEsxi, s
     next(d for d in src_vm["devices"] if d["type"] == "ParaVirtualSCSIController")["slot"] = 160
     nic = next(d for d in src_vm["devices"] if d["type"] == "VirtualVmxnet3")
     nic["slot"] = 192
+    # F137: connected now, set not to connect at power-on (a card connected by
+    # hand since the VM started): the shell cannot change that on a running VM
+    nic["start_connected"] = False
     # long enough for the whole log to be read before the freeze, on a machine that is busy with other things too
     guest = Guest("10.20.0.21", a, "1", b, sb, freeze_at=9.0, end_at=11.0)
     guest.noise = "Welcome to web-01\nLast login: Thu Nov 26 09:12:01 2026\n"     # what a login shell prints first
@@ -381,6 +435,7 @@ def test_move(admin: TestClient, ca: dict, cb: dict, a: FakeEsxi, b: FakeEsxi, s
     check("no password in the plan", "guest-password" not in str(plan) and "lab-password" not in str(plan))
     check("the check asked the API for no change", a.refused == [] and b.refused == [])
 
+    sb.door_locked = True               # the moved system holds its CD's door shut, as a real one does (D6c)
     r = admin.post("/virt/move/start", json=form).json()
     check(f"started ({r.get('error')})", r.get("ok"))
     job = wait_end(admin, r.get("id", ""))
@@ -388,6 +443,11 @@ def test_move(admin: TestClient, ca: dict, cb: dict, a: FakeEsxi, b: FakeEsxi, s
     check(f"moved (ended {job.get('state')}: {log[-4:]})", job.get("state") == "done")
     check("the API was asked for no change at all, on either host", a.refused == [] and b.refused == [])
     new_id = max(b.vms, key=lambda k: int(k))
+    check(f"ESXi's question about the CD's locked door was answered yes, that one and no other ({sb.answered})",
+          sb.answered == [(new_id, DOOR_ID, "0")] and not sb.door_locked)
+    check("nothing is left to tidy: the transfer card went after the CD, with no task in its way",
+          not any("not done" in t or "tidying is left" in t for t in log))
+    sb.door_locked, sb.answered = False, []
     new = b.vms[new_id]
     v = new.get("vmx_keys") or {}
     check("the new VM carries the VM's name from the start", new["name"] == "web-01" and v.get("displayName") == "web-01")
@@ -397,6 +457,12 @@ def test_move(admin: TestClient, ca: dict, cb: dict, a: FakeEsxi, b: FakeEsxi, s
     check("it started from the receiver CD", sb.boots[:1] == [(new_id, "receiver")])
     check("the controller and the card sit where they sat", v.get("scsi0.pciSlotNumber") == "160" and v.get("ethernet0.pciSlotNumber") == "192")
     check("the card keeps its address", v.get("ethernet0.address") == nic["mac"].lower())
+    card = next(d for d in new["devices"] if d.get("mac") == nic["mac"].lower())
+    check(f"F137: the card is written not to connect at power-on, as the old VM had it, connected by hand after the "
+          f"receiver's start, and connected now, as it was ({v.get('ethernet0.startConnected')}, {card.get('connected')})",
+          v.get("ethernet0.startConnected") == "FALSE" and card.get("connected") is True
+          and any(c == f"vim-cmd vmsvc/device.connection {new_id} {card['key']} 1" for c in sb.log)
+          and any("set not to connect at power-on, as on the old VM, and connected now" in t for t in log))
     check("the same hardware version and firmware", v.get("virtualHW.version") == "21" and v.get("firmware") == "efi")
     check("the same guest type", v.get("guestOS") == "almalinux-64")
     folder = sb.vmx_path(new).rsplit("/", 1)[0]
@@ -472,6 +538,9 @@ def test_undo(admin: TestClient, ca: dict, cb: dict, a: FakeEsxi, b: FakeEsxi, s
 def test_back(admin: TestClient, ca: dict, cb: dict, a: FakeEsxi, b: FakeEsxi, sa: EsxiShell, sb: EsxiShell,
               world: SshWorld) -> None:
     another_vm(a, "5", "queue-02", "10.20.0.60")
+    # F137: its card connected now and set not to connect at power-on, so the
+    # new VM's card is connected by hand after each start, a restart included
+    next(d for d in a.vms["5"]["devices"] if d["key"] == 4000)["start_connected"] = False
     guest = Guest("10.20.0.60", a, "5", b, sb)
     guest.mode = "hang"
     world.ends["10.20.0.60"] = guest
@@ -486,7 +555,8 @@ def test_back(admin: TestClient, ca: dict, cb: dict, a: FakeEsxi, b: FakeEsxi, s
     # somebody switches the new VM off and on in between: its transfer card does not connect by itself
     sb.run(f"vim-cmd vmsvc/power.off {new_id}", b"")
     sb.run(f"vim-cmd vmsvc/power.on {new_id}", b"")
-    tcard = next(d for d in b.vms[new_id]["devices"] if "mac" in d and d.get("start_connected") is False)
+    tcard = next(d for d in b.vms[new_id]["devices"] if d.get("mac") == (job.get("transfer") or {}).get("dst_mac"))
+    vmcard = next(d for d in b.vms[new_id]["devices"] if d.get("mac") == next(x for x in a.vms["5"]["devices"] if x["key"] == 4000)["mac"])
     time.sleep(1.0)
     check("switched off and on by hand, the new VM runs its receiver with the transfer card disconnected",
           sb.boots[-1] == (new_id, "receiver") and tcard["connected"] is False)
@@ -551,6 +621,9 @@ def test_back(admin: TestClient, ca: dict, cb: dict, a: FakeEsxi, b: FakeEsxi, s
     link = next((i for i, c in enumerate(since) if c == f"vim-cmd vmsvc/device.connection {new_id} {tcard['key']} 1"), -1)
     check(f"bringing it back powers the new VM on afresh, then connects its transfer card ({since})",
           0 <= on < link and not any("power.reset" in c for c in since))
+    check("F137: and the system's own card that connects by hand only, after the restart too",
+          vmcard.get("start_connected") is False
+          and on < next((i for i, c in enumerate(since) if c == f"vim-cmd vmsvc/device.connection {new_id} {vmcard['key']} 1"), -1))
     check("its start looked at the CD's image before the power-on",
           any("test -e" in c and "/envmove/envmove-" in c for c in since[:on]))
     job = wait_end(admin, jid, 60)
@@ -898,6 +971,89 @@ def test_closed(admin: TestClient, ca: dict, cb: dict, a: FakeEsxi, b: FakeEsxi,
 
 
 # ── 9. the pages ───────────────────────────────────────────────
+def test_whoami(admin: TestClient, ca: dict, cb: dict, a: FakeEsxi, b: FakeEsxi, sa: EsxiShell, sb: EsxiShell,
+                world: SshWorld) -> None:
+    """F128: the machine that answers at the VM's address must show it is
+    the VM before anything is read from it or run in it."""
+    import uuid as _uuid
+    another_vm(a, "21", "whoami-01", "10.20.2.10")
+    a.vms["21"]["uuid"] = str(_uuid.uuid5(_uuid.NAMESPACE_DNS, "whoami-01.vm.fake"))
+    pin = f"move:guest:{ca['id']}:21"
+    pam.forget_pin(pin)
+    other = Guest("10.20.2.10", a, "21", b, sb)
+    other.uuid, other.vmware = "9b2f8c1e-0d4a-4c7e-8f3b-2a6d5e9c1b70", False    # a machine on Proxmox, say
+    world.ends["10.20.2.10"] = other
+    seen, forgot = len(world.seen), len(audits("virt_move_ssh_key_forgotten"))
+    r = admin.post("/virt/move/check", json=form_for(ca, cb, "21")).json()
+    plan = r.get("plan") or {}
+    said = " | ".join(plan.get("problems") or [r.get("error") or ""])
+    check(f"another machine at the VM's address is refused ({said[:160]})",
+          not plan.get("ok") and "is not shown to be this VM" in said and "nothing was run in it" in said)
+    check("the refusal names both UUIDs and what VMware Tools said",
+          "9b2f8c1e-0d4a-4c7e-8f3b-2a6d5e9c1b70" in said and guest_reads_of(a, "21") in said
+          and "VMware hypervisor product" in said)
+    check("one command reached that machine: the question, nothing else",
+          len([s for s in world.seen[seen:] if s[0] == "10.20.2.10"]) == 1)
+    check("the key that machine showed was not kept, and that is audited",
+          pam.host_pin(pin) is None and len(audits("virt_move_ssh_key_forgotten")) == forgot + 1
+          and "The key it showed was not kept" in said
+          and not any("first SSH contact with the guest" in n for n in plan.get("notes") or []))
+
+    # the VM itself, once the other machine is off the address
+    vm_guest = Guest("10.20.2.10", a, "21", b, sb)
+    world.ends["10.20.2.10"] = vm_guest
+    r = admin.post("/virt/move/check", json=form_for(ca, cb, "21")).json()
+    plan = r.get("plan") or {}
+    check(f"the VM itself is let through, by its own UUID ({plan.get('problems')})", plan.get("ok"))
+    check("the plan keeps the UUID the system showed", (plan.get("src") or {}).get("guest_uuid") == guest_reads_of(a, "21"))
+
+    # a system moved here while running reads an earlier VM's UUID until it restarts
+    pam.forget_pin(pin)
+    moved = Guest("10.20.2.10", a, "21", b, sb)
+    moved.uuid = "1f0e2d3c-4b5a-4968-8776-655443322110"
+    world.ends["10.20.2.10"] = moved
+    r = admin.post("/virt/move/check", json=form_for(ca, cb, "21")).json()
+    plan = r.get("plan") or {}
+    notes = " | ".join(plan.get("notes") or [])
+    check(f"a system with an earlier VM's UUID shows it is this VM through this VM's log ({plan.get('problems')})",
+          plan.get("ok") and "an earlier VM's" in notes and "wrote to this VM's own log" in notes)
+    check("its log holds the word it wrote", b"Guest: envmap-whoami-" in
+          sa.files.get(sa.vmx_path(a.vms["21"]).rsplit("/", 1)[0] + "/vmware.log", b""))
+    check("the plan keeps the UUID it reads, the earlier VM's",
+          (plan.get("src") or {}).get("guest_uuid") == "1f0e2d3c-4b5a-4968-8776-655443322110")
+
+    # during the move the system is known by the UUID proven at the check: after
+    # it arrives on the new VM, its VMware Tools write to that VM's log, not this one's
+    moved.vmware = False
+    side = esxshell.EsxiShell(ca, "21", "root", "guest-password", "10.20.2.10:22", "", True,
+                              guest_uuid="1f0e2d3c-4b5a-4968-8776-655443322110")
+    code, _ = side.exec("true")
+    check("a move's own side knows the system by the UUID the check proved", code == 0 and side._proven)
+    bare = esxshell.EsxiShell(ca, "21", "root", "guest-password", "10.20.2.10:22", "", True)
+    try:
+        bare.exec("true")
+        check("without that UUID the same machine is not taken for the VM", False)
+    except virt.VirtError as e:
+        check("without that UUID the same machine is not taken for the VM", "is not shown to be this VM" in str(e))
+    n = len(world.seen)
+    try:
+        bare.exec("true")
+    except virt.VirtError:
+        pass
+    check("a machine refused once is not asked again by the same side", len(world.seen) == n)
+    job = {"id": "whoami-job", "src": {"conn": ca["id"], "node": "", "vm": "21", "road": "shell",
+                                       "guest_at": "10.20.2.10:22", "guest_uuid": "1f0e2d3c-4b5a-4968-8776-655443322110"},
+           "dst": {"conn": cb["id"], "node": "", "road": "shell"}, "built": {}, "state": "done"}
+    src, _ = vmmove._sides(job)
+    check("a move's sides are made with the UUID kept in its plan",
+          src.known_uuid == "1f0e2d3c-4b5a-4968-8776-655443322110" and src.guest_fixed)
+    pam.forget_pin(pin)
+
+
+def guest_reads_of(host: FakeEsxi, moid: str) -> str:
+    return moveside.vmware_uuid(host.vms[moid]["uuid"])
+
+
 def test_pages(admin: TestClient, looker: TestClient, ca: dict, cb: dict, paid: dict) -> None:
     r = admin.get(f"/virt/move?c={ca['id']}&vm=2")
     check("a free host's form asks for the guest's SSH address and says why",
@@ -1030,7 +1186,8 @@ def main() -> int:
         test_cd_left(admin, ca, cb, a, b, sa, sb, world)
         test_half_made(admin, ca, cb, a, b, sa, sb, world, c, paid)
         test_closed(admin, ca, cb, a, b, sa, sb, world)
-        test_pages(admin, looker, ca, cb, paid)
+        test_pages(admin, looker, ca, cb, paid)      # forgets the key test_closed changed
+        test_whoami(admin, ca, cb, a, b, sa, sb, world)
         test_readback(cb, b, sb)
     finally:
         for h in (a, b, c):

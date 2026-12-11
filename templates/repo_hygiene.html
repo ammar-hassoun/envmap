@@ -1,0 +1,177 @@
+{% extends "base.html" %}
+{% block crumbs %}<a href="/repos">GitOps repos</a> <span class="sep">/</span> <b>Repository hygiene</b>{% endblock %}
+{% block content %}
+{#- Plaintext secrets and unpinned GitHub Actions in the working copies the
+    portal already holds (app/hygiene.py).
+
+    A FINDING NEVER SHOWS ITS VALUE. Nothing here can print one: the rows carry
+    rule, file, line and key, and Seal posts the line and the key, never the
+    secret — the route reads the value off disk at that moment.
+
+    Rows, not a table: a table in a card is clipped on a phone (CLAUDE.md, "A
+    FIXED WIDTH IN THE FRAME"), and a finding's file path is the longest thing
+    on the page. -#}
+<style>
+  .hy-row { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px;
+    padding:11px 0; border-top:1px solid var(--line); }
+  .hy-row:first-child { border-top:0; }
+  .hy-what { display:flex; flex-direction:column; gap:3px; min-width:0; flex:1 1 260px; }
+  .hy-what b { font-size:13.5px; }
+  .hy-loc { font-family:var(--mono); font-size:12px; color:var(--text2);
+    word-break:break-all; }
+  .hy-key { font-family:var(--mono); font-size:11.5px; color:var(--muted);
+    word-break:break-all; }
+  .hy-acts { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .hy-acts form { margin:0; }
+  .hy-why { font-size:11.5px; color:var(--muted); flex-basis:100%; }
+  .hy-head { display:flex; flex-wrap:wrap; gap:6px 10px; align-items:center;
+    font-family:var(--mono); font-size:12.5px; word-break:break-all; min-width:0; }
+  .hy-meta { font-size:12px; color:var(--muted); margin-top:6px; }
+  .hy-brc { font-family:var(--mono); font-size:11px; color:var(--muted);
+    border:1px solid var(--line); border-radius:99px; padding:2px 8px; }
+  .hy-sha { font-family:var(--mono); font-size:11.5px; color:var(--ok-ink); word-break:break-all; }
+  .hy-clean { color:var(--muted); font-size:13px; padding:6px 0; }
+  .hy-know { font-size:12.5px; color:var(--muted); line-height:1.6; margin:0; padding-left:18px; }
+  .hy-know li { margin:3px 0; }
+</style>
+
+<div class="page-head">
+  <div>
+    <h1>Repository hygiene</h1>
+    <p class="sub">Plaintext secrets and GitHub Actions not pinned to a commit,
+      in the GitOps repositories EnvMap already holds. Read-only, and nothing
+      leaves this installation: a finding shows its file, line and key, never
+      the value.</p>
+  </div>
+  <a class="btn btn-ghost" style="white-space:nowrap;flex:none;" href="/repos/hygiene?refresh=1{{ '&kind=' ~ kind if kind != 'all' }}">↻ Rescan now</a>
+</div>
+
+{% if msg %}<div class="flash">✓ {{ msg }}</div>{% endif %}
+{% if err %}<div class="flash err">⚠ {{ err }}</div>{% endif %}
+
+<div class="ex-tiles">
+  <a class="ex-tile {{ 'bad' if hyg.total else ('quiet' if hyg.pending else 'ok') }} {{ 'on' if kind == 'all' }}" href="/repos/hygiene">
+    <span class="ico">{{ glyph("shield", 17) }}</span>
+    <span><span class="big">{{ hyg.total }}</span>
+      <span class="cap">finding{{ 's' if hyg.total != 1 }}</span>
+      <span class="sub">every rule</span></span></a>
+  <a class="ex-tile {{ 'bad' if hyg.secrets else 'quiet' }} {{ 'on' if kind == 'secrets' }}" href="/repos/hygiene?kind=secrets">
+    <span class="ico">{{ glyph("key-round", 17) }}</span>
+    <span><span class="big">{{ hyg.secrets }}</span>
+      <span class="cap">plaintext secret{{ 's' if hyg.secrets != 1 }}</span>
+      <span class="sub">values, keys, tokens</span></span></a>
+  <a class="ex-tile {{ 'warn' if hyg.actions else 'quiet' }} {{ 'on' if kind == 'actions' }}" href="/repos/hygiene?kind=actions">
+    <span class="ico">{{ glyph("workflow", 17) }}</span>
+    <span><span class="big">{{ hyg.actions }}</span>
+      <span class="cap">unpinned action{{ 's' if hyg.actions != 1 }}</span>
+      <span class="sub">tag or branch, not a SHA</span></span></a>
+  <a class="ex-tile" href="/repos">
+    <span class="ico">{{ glyph("git-branch", 17) }}</span>
+    <span><span class="big">{{ hyg.repos|length }}</span>
+      <span class="cap">checkout{{ 's' if hyg.repos|length != 1 }} scanned</span>
+      <span class="sub">{% if hyg.pending %}{{ hyg.pending }} still scanning{% else %}up to date{% endif %}</span></span></a>
+</div>
+
+{% if not hyg.repos %}
+<div class="empty">
+  <div class="big">{{ glyph("git-branch", 40) }}</div>
+  <h2>No repositories to check</h2>
+  <p>Declare an environment with its repository on a cluster, and its working
+     copy is checked here on the next refresh.</p>
+  <a class="btn" href="/settings/clusters">Add a cluster</a>
+</div>
+{% endif %}
+
+{% for r in hyg.repos %}
+<div class="card" id="r-{{ r.key }}">
+  <div class="card-b">
+    <div class="hy-head">{{ glyph('git-branch', 14) }}<span>{{ r.url }}</span>
+      {% if r.branch %}<span class="hy-brc">{{ r.branch }}</span>{% endif %}</div>
+    <div class="hy-meta">
+      {% for e in r.readers %}{{ e.project }} · {{ e.region }} · <a href="/p/{{ e.pid }}/{{ e.rgid }}/{{ e.env }}">{{ e.env }}</a>{{ ', ' if not loop.last }}{% endfor %}
+      {% if not r.pending %} — {{ r.files }} file{{ 's' if r.files != 1 }},
+        {{ '%.1f'|format(r.bytes / 1048576) }} MB, scanned in {{ r.took }} s{% endif %}
+    </div>
+    {% if r.partial %}<div class="flash err" style="margin-top:10px;">⚠ Partial scan: {{ r.why }} —
+      the caps are {{ limits.files }} files and {{ limits.mb }} MB per repository.</div>{% endif %}
+
+    {% if r.pending %}
+    <div class="hy-clean">The first scan of this repository is running — reload in a moment.</div>
+    {% elif not r.shown %}
+    <div class="hy-clean">{{ glyph('circle-check', 14) }} Nothing found{{ ' for this filter' if kind != 'all' }}.</div>
+    {% else %}
+    <div style="margin-top:8px;">
+    {% for f in r.shown %}
+      <div class="hy-row" id="f-{{ f.id }}">
+        <span class="sv sv-{{ f.severity }}"><i>{{ f.severity }}</i></span>
+        <div class="hy-what">
+          <b>{{ f.label }}</b>
+          <span class="hy-loc">{{ f.file }}:{{ f.line }}</span>
+          {% if f.rule == 'action-unpinned' %}
+          <span class="hy-key">uses: {{ f.action }}@{{ f.ref or '(no ref)' }}</span>
+          {% if f.resolved and f.resolved.sha %}
+          <span class="hy-sha">{{ f.resolved.kind or 'ref' }} {{ f.ref }} points at {{ f.resolved.sha }} today —
+            pin it as {{ f.action }}@{{ f.resolved.sha }} # {{ f.ref }}</span>
+          {% elif f.resolved and f.resolved.error %}
+          <span class="hy-key">{{ f.resolved.error }}</span>
+          {% endif %}
+          {% elif f.key %}
+          <span class="hy-key">key {{ f.key }}</span>
+          {% endif %}
+        </div>
+        <div class="hy-acts">
+          {% if f.rule == 'action-unpinned' %}
+            {% if f.ref and not (f.resolved and f.resolved.sha) %}
+            <form method="post" action="/repos/hygiene/resolve">
+              <input type="hidden" name="action" value="{{ f.action }}">
+              <input type="hidden" name="ref" value="{{ f.ref }}">
+              <button class="abtn" type="submit"
+                      title="ask the public repository, without a token, which commit {{ f.ref }} is">Look up SHA</button>
+            </form>
+            {% endif %}
+          {% elif f.seal %}
+            {% if f.seal.why %}
+            <button class="abtn go" disabled title="{{ f.seal.why }}">Seal</button>
+            {% else %}
+            <form method="post" action="/p/{{ f.seal.pid }}/{{ f.seal.rgid }}/{{ f.seal.env }}/s/{{ f.seal.fname }}/raw/seal-finding"
+                  data-confirm="Seal {{ f.key }} into this file's SealedSecret block and remove the plaintext line? Nothing is pushed: the file opens next, for you to review and commit.">
+              <input type="hidden" name="line" value="{{ f.line }}">
+              <input type="hidden" name="key" value="{{ f.key }}">
+              <button class="abtn go" type="submit">Seal</button>
+            </form>
+            {% endif %}
+            <a class="abtn" href="/p/{{ f.seal.pid }}/{{ f.seal.rgid }}/{{ f.seal.env }}/s/{{ f.seal.fname }}">Open file</a>
+          {% endif %}
+        </div>
+        {% if f.seal and f.seal.why %}<div class="hy-why">Seal: {{ f.seal.why }}.</div>{% endif %}
+      </div>
+    {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+</div>
+{% endfor %}
+
+<div class="card">
+  <div class="card-h">Good to know</div>
+  <div class="card-b">
+    <ul class="hy-know">
+      <li>Checked on the repository refresh (every 5 minutes, after the fetch), and
+        only when a repository's commit or working copy changed. Each repository is
+        capped at {{ limits.files }} files and {{ limits.mb }} MB; a file over
+        {{ limits.file_kb }} KB is skipped, and at most {{ limits.findings }} findings are kept.</li>
+      <li>Not reported: SealedSecret blocks and documents, SOPS-encrypted files,
+        ExternalSecret, <code>secretKeyRef</code>/<code>valueFrom</code>,
+        <code>${VAR}</code> and template placeholders, and example values such as
+        <code>changeme</code> or <code>&lt;password&gt;</code>.</li>
+      <li>A line you have decided is fine: add the comment <code># envmap:ignore</code>
+        to it in git.</li>
+      <li><b>Seal</b> moves the value into the file's SealedSecret block under the
+        same key name and removes the plaintext line, in the working copy only. The
+        file opens next; review the diff and press <b>commit &amp; push</b> there.</li>
+      <li><b>Look up SHA</b> asks the action's public repository, without a token,
+        which commit the tag or branch is today. A private action stays unresolved.</li>
+    </ul>
+  </div>
+</div>
+{% endblock %}

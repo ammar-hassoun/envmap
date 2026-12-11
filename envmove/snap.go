@@ -75,6 +75,25 @@ func ioctl(fd int, req, arg uintptr) error {
 
 func out(s string) { syscall.Write(1, []byte(s)) }
 
+// pciRescan has the kernel find again what was let go of, waited for at most
+// 30 seconds. A device removal that never finished holds the kernel's PCI
+// lock (the frozen part then thaws without it: core.c, letgo_timed), and a
+// rescan behind it would never return: what this program still has to put
+// back after it (VMware Tools, the screen, the console) would never be.
+func pciRescan() {
+	done := make(chan struct{})
+	go func() {
+		pciComeBack()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		out("envmove: the devices let go of are not back after 30 s (a removal never finished); " +
+			"they come back once it does, or at the next restart\n")
+	}
+}
+
 func nap(ms int) {
 	ts := syscall.Timespec{Sec: int64(ms / 1000), Nsec: int64(ms%1000) * 1e6}
 	syscall.Nanosleep(&ts, nil)
@@ -117,11 +136,6 @@ func writeFull(fd int, b []byte) error {
 type ifreq [40]byte
 
 func (r *ifreq) name(n string) *ifreq { copy(r[:15], n); return r }
-
-type netID struct {
-	Name, MAC    string
-	IP, Mask, GW [4]byte
-}
 
 func ifNameAt(s, idx int) string {
 	var r ifreq
@@ -233,10 +247,6 @@ func ifConfigure(s int, name string, id netID) error {
 	return nil
 }
 
-// viaCard, when set, is the address of the card that carries the move (a
-// transfer card of its own) instead of the card of the default route.
-var viaCard string
-
 // afterLine, when set, is the new machine's transfer card, with which the
 // arrived system tells the copy it left behind to power off (core.c, tellold).
 var afterLine string
@@ -266,9 +276,10 @@ func cards() []netID {
 
 // netIdentity is the card that carries the move: the transfer card named with
 // -via, otherwise the card of the default route, as the system has it now.
-func netIdentity() (netID, error) {
+// peer is the receiver's address.
+func netIdentity(peer net.IP) (netID, error) {
 	if viaCard != "" {
-		return viaIdentity(viaCard)
+		return viaIdentity(viaCard, peer)
 	}
 	var id netID
 	b, err := os.ReadFile("/proc/net/route")
@@ -298,7 +309,7 @@ func netIdentity() (netID, error) {
 
 // viaIdentity is the transfer card with this address: its name, address and
 // mask, and the gateway of a route through it (a routed transfer network).
-func viaIdentity(mac string) (netID, error) {
+func viaIdentity(mac string, peer net.IP) (netID, error) {
 	var id netID
 	mac = strings.ToLower(mac)
 	for _, c := range cards() {
@@ -315,6 +326,19 @@ func viaIdentity(mac string) (netID, error) {
 	}
 	defer syscall.Close(s)
 	id.IP, id.Mask = ifGet(s, id.Name, 0x8915), ifGet(s, id.Name, 0x891b)
+	if ifc, err := net.InterfaceByName(id.Name); err == nil {
+		if as, err := ifc.Addrs(); err == nil {
+			var nets []*net.IPNet
+			for _, a := range as {
+				if n, ok := a.(*net.IPNet); ok {
+					nets = append(nets, n)
+				}
+			}
+			if ip, mask, ok := cardAddr(nets, peer); ok {
+				id.IP, id.Mask = ip, mask
+			}
+		}
+	}
 	if id.IP == [4]byte{} {
 		return id, fmt.Errorf("the transfer card %s has no IPv4 address", id.Name)
 	}
@@ -337,7 +361,11 @@ type hello struct {
 	Map     string   `json:"map"`
 	Release string   `json:"release"`
 	Flags   []string `json:"flags"`
-	Removed string   `json:"removed,omitempty"` // ranges of the sender's memory taken out of use before the move
+	// The sender's time-stamp counter rate as its kernel measured it (Hz, 0 if
+	// unknown): a missing clock-trust flag is accepted only at the same rate
+	// (cpuflags.go).
+	TscHz   uint64 `json:"tsc_hz,omitempty"`
+	Removed string `json:"removed,omitempty"` // ranges of the sender's memory taken out of use before the move
 	// The disk controllers that stay attached through the move, as
 	// "ADDRESS VENDOR:DEVICE CLASS": each must be at the same address on the
 	// receiver, and be the same device (or, for NVMe and SATA, of the same
@@ -347,6 +375,9 @@ type hello struct {
 	// Where the moving system will wait for its verdict (IP:PORT on its
 	// transfer card): the receiver must be able to reach it.
 	Verdict string `json:"verdict,omitempty"`
+	// The moving kernel's PCI windows, "start-end,…": none may cover memory
+	// on the receiver (pciwin.go).
+	Windows string `json:"windows,omitempty"`
 }
 
 // answerProbes answers the receiver's "can you be reached?" on the verdict
@@ -470,15 +501,12 @@ func without(m, cut []region) []region {
 // them elsewhere and never hands them out again ("soft offline"). A page out
 // of use is not saved in the memory image either, so the receiver need not
 // have memory there.
-func takeOutOfUse(gaps []region) error {
-	for _, g := range gaps {
-		for a := g.Start &^ (page - 1); a <= g.End; a += page {
-			if err := os.WriteFile("/sys/devices/system/memory/soft_offline_page", []byte(fmt.Sprintf("%#x", a)), 0o200); err != nil {
-				return fmt.Errorf("the page at %#x cannot be taken out of use here: %w", a, err)
-			}
-		}
-	}
-	return nil
+func takeOutOfUse(gaps []region) ([]uint64, error) {
+	return takeOut(spansOf(gaps), func(a uint64) error {
+		return os.WriteFile("/sys/devices/system/memory/soft_offline_page", []byte(fmt.Sprintf("%#x", a)), 0o200)
+	}, func(err error) bool {
+		return errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.EAGAIN)
+	}, func() { time.Sleep(100 * time.Millisecond) })
 }
 
 // errGaps is a refusal for no other reason than memory the receiver does not have.
@@ -516,12 +544,19 @@ func cpuFlags() []string {
 // noMessageInterrupts lists the disk and network devices here that can only
 // raise interrupts the old way. The arriving system cannot route those on a
 // changed chipset, so such a device would be dead after the move.
-func noMessageInterrupts() []string {
+func noMessageInterrupts(routed map[[3]uint8]bool) []string {
 	var bad []string
 	devs, _ := pciList()
 	for _, d := range devs {
 		c, err := os.ReadFile(pciRoot + "/" + d.Addr + "/config")
 		if err != nil || len(c) < 64 || (c[0x0b] != 1 && c[0x0b] != 2) {
+			continue
+		}
+		var bus, slot, fn uint
+		if n, _ := fmt.Sscanf(d.Addr, "0000:%x:%x.%x", &bus, &slot, &fn); n == 3 && routed[[3]uint8{uint8(bus), uint8(slot), c[0x3d]}] {
+			continue // its pin's input travels with the move (PCIGSI, pcigsi.go)
+		}
+		if legacyIDE(c) {
 			continue
 		}
 		found := false
@@ -570,46 +605,27 @@ func driverNames() []string {
 	return out
 }
 
-// powerOffCodes reads, from this machine's own ACPI program, the two numbers
-// that ask it to power off (the \_S5 package). It only reads the table as
-// data; nothing is executed.
-func powerOffCodes() (a, b byte, ok bool) {
-	d, err := os.ReadFile("/sys/firmware/acpi/tables/DSDT")
-	if err != nil {
-		return 0, 0, false
-	}
-	for i := bytes.Index(d, []byte("_S5_")); i > 0 && i+12 < len(d); {
-		p := i + 4
-		if (d[i-1] == 0x08 || (i > 1 && d[i-1] == 0x5c && d[i-2] == 0x08)) && d[p] == 0x12 { // a Name holding a Package
-			p += 1 + 1 + int(d[p+1]>>6) // the package opcode and its length bytes
-			p++                         // the element count
-			val := func() (byte, bool) {
-				if p >= len(d) {
-					return 0, false
-				}
-				switch d[p] {
-				case 0x00, 0x01: // Zero, One
-					p++
-					return d[p-1], true
-				case 0x0a: // a byte constant
-					p += 2
-					return d[p-1], p <= len(d)
-				}
-				return 0, false
-			}
-			if a, ok = val(); ok {
-				if b, ok = val(); ok {
-					return a, b, true
-				}
-			}
+// acpiHere is what the receiver says about its ACPI tables: what the CD's
+// receiver read and handed over (acpifacts.go), or else this kernel's own
+// reading.
+func acpiHere() []string {
+	if b, err := os.ReadFile(handedACPIPath); err == nil {
+		if l := handedACPI(b); len(l) > 0 {
+			return l
 		}
-		j := bytes.Index(d[i+4:], []byte("_S5_"))
-		if j < 0 {
-			break
-		}
-		i += 4 + j
 	}
-	return 0, 0, false
+	return acpiFacts()
+}
+
+// acpiFacts is this kernel's own reading of its ACPI tables.
+func acpiFacts() []string {
+	d, _ := os.ReadFile("/sys/firmware/acpi/tables/DSDT")
+	f, _ := os.ReadFile("/sys/firmware/acpi/tables/FACP")
+	out := acpiFactLines(d, f, floppyControllers())
+	if l := pciGSILine(); l != "" {
+		out = append(out, l) // where the PCI interrupt pins go, as this machine's ACPI program says (pcigsi.go)
+	}
+	return out
 }
 
 // judge is the receiver's answer to "may this system come here?".
@@ -619,6 +635,7 @@ func judge(h hello, here []region) (lines []string, ok bool) {
 	if err != nil {
 		return []string{"cannot read the sender's memory map: " + err.Error()}, false
 	}
+	own := from // as its kernel holds it, ranges taken out of use included
 	if h.Removed != "" {
 		cut, err := parseMap(h.Removed)
 		if err != nil {
@@ -634,6 +651,20 @@ func judge(h hello, here []region) (lines []string, ok bool) {
 		ok = false
 	} else {
 		lines = append(lines, "memory: every range the sender uses is memory here")
+	}
+	if ws, err := parseWindows(h.Windows); err != nil {
+		lines = append(lines, "devices: cannot read the moving system's device windows: "+err.Error())
+		ok = false
+	} else if on := windowsOnMemory(ws, own, here); len(on) > 0 {
+		for _, g := range on {
+			lines = append(lines, fmt.Sprintf("devices: the moving system's kernel gives devices addresses in %x-%x "+
+				"(a window of the machine it started on), and that is memory here: a device given an address there "+
+				"after the move would read and write this machine's memory instead (%d MiB of it)", g.Start, g.End,
+				(g.End-g.Start+1)>>20))
+		}
+		ok = false
+	} else if len(ws) > 0 {
+		lines = append(lines, fmt.Sprintf("devices: the moving system's %d device window(s) cover no memory here", len(ws)))
 	}
 	if h.Verdict != "" {
 		if err := verdictReachable(h.Verdict); err != nil {
@@ -666,38 +697,49 @@ func judge(h hello, here []region) (lines []string, ok bool) {
 	for _, f := range cpuFlags() {
 		mine[f] = true
 	}
-	var missing []string
-	for _, f := range h.Flags {
-		if !mine[f] {
-			missing = append(missing, f)
-		}
-	}
-	if len(missing) > 0 {
-		lines = append(lines, "processor: the sender uses features this machine does not offer: "+strings.Join(missing, " "))
+	line, fit := flagVerdict(h.Flags, mine, h.TscHz, tscHz())
+	lines = append(lines, line)
+	if !fit {
 		ok = false
-	} else {
-		lines = append(lines, fmt.Sprintf("processor: all %d features the sender sees are offered here", len(h.Flags)))
 	}
 	for _, a := range driverNames() {
 		lines = append(lines, "MODALIAS="+a) // what this machine's devices ask a driver to answer to
 	}
-	if d, err := os.ReadFile("/sys/firmware/acpi/tables/DSDT"); err == nil {
-		lines = append(lines, fmt.Sprintf("DSDT=%x", sha256.Sum256(d))) // to tell whether this is the same platform
+	facts := acpiHere()
+	lines = append(lines, facts...) // DSDT=, S5=, FADT=, FDC=, PCIHP=, PCIGSI= (acpifacts.go)
+	// Where the sender's firmware memory can go here, if it does not call this
+	// machine's firmware (fwcarry_linux.go).
+	fw, cut := firmwareCarry(spansOf(from), spansOf(here))
+	lines = append(lines, "FWMEM="+fwMemSpec(fw))
+	if cut {
+		lines = append(lines, fmt.Sprintf("firmware tables: the sender's firmware memory is more than %d MiB; the first %d MiB can go along", fwCarryMax>>20, fwCarryMax>>20))
 	}
-	if a, b, ok := powerOffCodes(); ok {
-		lines = append(lines, fmt.Sprintf("S5=%d,%d", a, b)) // what this machine wants written to power off
-	}
-	if b, err := os.ReadFile("/sys/firmware/acpi/tables/FACP"); err == nil {
-		lines = append(lines, fmt.Sprintf("FADT=%x", b)) // this machine's ACPI register addresses, for the acpiports fix
-	}
-	lines = append(lines, fmt.Sprintf("FDC=%d", floppyControllers())) // a floppy controller here (ISA, announced by ACPI)
 	if kvmGuest() {
 		lines = append(lines, "KVM=1") // this hypervisor is KVM: KVM's shortcuts keep working here
 	} else {
 		lines = append(lines, "KVM=0")
 	}
-	if bad := noMessageInterrupts(); len(bad) > 0 {
-		lines = append(lines, "warning: these devices here have no message interrupts and will not work for the arriving system: "+strings.Join(bad, ", "))
+	lines = append(lines, fmt.Sprintf("APICBUS=%d", apicBusHz())) // what this machine's interrupt controller timers count from (procfix.go)
+	lines = append(lines, fmt.Sprintf("MCEBANKS=%d", mceBanks())) // how many machine-check banks this machine has
+	lines = append(lines, msrsHello())                            // which registers this kernel writes back on waking it can, here (msrs.go)
+	// Whose guest tools the arriving system should run, and whether this
+	// kernel drives PCIe hot-plug itself (platform.go).
+	lines = append(lines, "PLATFORM="+thisPlatform())
+	// QEMU's PCI hot-plug registers and the chipset's interrupt routing, for
+	// a system that will run no ACPI program here (pcihp.go).
+	lines = append(lines, pciHello()...)
+	lines = append(lines, fmt.Sprintf("PCIEHP=%d", map[bool]int{true: 1}[nativeHotplug()]))
+	routed := map[[3]uint8]bool{}
+	for _, l := range facts {
+		if strings.HasPrefix(l, "PCIGSI=") {
+			rs, _ := parseGSISpec(l[7:])
+			for _, r := range rs {
+				routed[[3]uint8{r.bus, r.slot, r.pin}] = true
+			}
+		}
+	}
+	if bad := noMessageInterrupts(routed); len(bad) > 0 {
+		lines = append(lines, "warning: these devices here have no message interrupts and no interrupt the arriving system can find, and will not work for it: "+strings.Join(bad, ", "))
 	}
 	return lines, ok
 }
@@ -710,6 +752,17 @@ var (
 	targetS5      []byte // the receiver's two power-off codes
 	targetDSDT    string // a fingerprint of the receiver's ACPI program
 	targetKVM     bool   // the receiver runs on KVM too
+	targetAPICBus uint64 // the receiver's local APIC timer clock in Hz (0: it did not say), for the apicrate fix
+	targetBanks   int    // the receiver's machine-check banks (0: it did not say), for the mcebanks fix
+	// Which processor registers the receiver's kernel found it can write back
+	// on waking, and whether it said (msrs.go, the msrs fix).
+	targetMSRs     map[uint32]bool
+	targetMSRsSaid bool
+	// The receiver's hypervisor ("vmware", "kvm", ...; "": it did not say), for
+	// the guest tools on arrival, and whether its kernel drives PCIe hot-plug
+	// itself, for the pciehp fix (platform.go).
+	targetPlatform string
+	targetPCIEHP   bool
 )
 
 func preflight(to string, h hello) error {
@@ -759,8 +812,44 @@ func preflight(to string, h hello) error {
 				targetKVM = line == "KVM=1"
 				continue
 			}
+			if strings.HasPrefix(line, "APICBUS=") {
+				targetAPICBus, _ = strconv.ParseUint(line[8:], 10, 64)
+				continue
+			}
+			if strings.HasPrefix(line, "MCEBANKS=") {
+				targetBanks, _ = strconv.Atoi(line[9:])
+				continue
+			}
+			if strings.HasPrefix(line, "MSRS=") {
+				targetMSRs, targetMSRsSaid = parseMSRs(line[5:])
+				continue
+			}
+			if strings.HasPrefix(line, "PLATFORM=") {
+				targetPlatform = line[9:]
+				continue
+			}
+			if strings.HasPrefix(line, "PCIHP=") {
+				targetPCIHP = line[6:]
+				continue
+			}
+			if strings.HasPrefix(line, "IRQROUTE=") {
+				targetIRQRoute = line[9:]
+				continue
+			}
+			if strings.HasPrefix(line, "PCIGSI=") {
+				targetPCIGSI = line[7:]
+				continue
+			}
+			if strings.HasPrefix(line, "PCIEHP=") {
+				targetPCIEHP = line == "PCIEHP=1"
+				continue
+			}
 			if strings.HasPrefix(line, "FDC=") {
 				targetFDC = line[4:]
+				continue
+			}
+			if strings.HasPrefix(line, "FWMEM=") {
+				fwSaid, targetFWMem = true, parseFWMem(line[6:])
 				continue
 			}
 			if strings.HasPrefix(line, "DSDT=") {
@@ -814,6 +903,34 @@ func floppyToDrop() bool {
 // again: the drive stays known after the move and every read of it fails, so
 // its driver is unloaded when the new machine has none.
 func afterArrival() {
+	keepNames()
+	// EnvMap takes the receiver's disc out as soon as the guest tools answer,
+	// and a disc pulled from a drive the kernel is reading is a burst of I/O
+	// errors in its log: it is let go of from inside first (cdeject.go),
+	// beside the steps below and before the guest tools.
+	cdGone := make(chan struct{})
+	go func() { ejectReceiverCD(); close(cdGone) }()
+	// Before the guest tools: they are what EnvMap waits for, and the first
+	// thing it does when they answer is take the transfer card away, which
+	// on Proxmox is a hot-plug only the answerer can complete for a system
+	// that runs no ACPI program here (M005b, 9 December 2026: started last,
+	// it came 9 seconds after Proxmox had given up).
+	startPCIHP()
+	putFirmwareBack() // before anything reads the firmware's tables (fwcarry_linux.go)
+	// The cards, after the answerer (EnvMap's first act on arrival is a
+	// hot-plug) and beside the guest tools (netagain.go, M021c).
+	cardsBack := netBack()
+	<-cdGone
+	if targetPlatform != "" {
+		platformTools(targetPlatform)
+		kdumpAfter()
+	}
+	dropFloppy()
+	<-cardsBack
+	arrivalToHost() // last: what EnvMap reads without a sign-in on ESXi (hostlog.go)
+}
+
+func dropFloppy() {
 	if targetFDC != "0" {
 		return
 	}
@@ -864,6 +981,10 @@ func tokenOK(c net.Conn) bool {
 	return rxToken == "" || subtle.ConstantTimeCompare(got, []byte(rxToken)) == 1
 }
 
+// froze is set the moment the frozen part is started: from there an error of
+// send is not one that left the system as it was (main.go).
+var froze bool
+
 // errSaid is returned when the failure has already been printed.
 var errSaid = errors.New("")
 
@@ -894,23 +1015,71 @@ func chooseFixes(kept []string) []string {
 	if d, err := os.ReadFile("/sys/firmware/acpi/tables/DSDT"); err == nil {
 		mine = fmt.Sprintf("%x", sha256.Sum256(d))
 	}
-	if mine == "" || targetDSDT != mine {
-		// Another platform's ACPI program on the other side: stop running ours, take its addresses.
-		f = append(f, "acpioff", "acpiports")
+	if mine == "" || targetDSDT != mine || acpiOffAlready() {
+		// Another platform's ACPI program on the other side: stop running ours, take its addresses,
+		// and find the new machine's PCI interrupt inputs another way (pcigsi.go). A kernel a
+		// move before this one stopped running its program runs none until it restarts, even
+		// back on the machine it started on, and holds the last receiver's addresses.
+		f = append(f, "acpioff", "acpiports", "pcigsi")
 	}
-	if kvmGuest() && !targetKVM {
-		// Started on KVM, landing elsewhere: KVM's shortcuts have to go.
-		f = append(f, "kvm")
+	if kvmGuest() {
+		// Started on KVM: landing elsewhere, KVM's shortcuts have to go; and
+		// once a move has made them go, the receiver keeps the clock records
+		// on every move after it, KVM or not (platform.go, kvmClockFix).
+		left, err := kvmLeft()
+		if kvmClockFix(hvVendor() == "KVMKVMKVM", left || err != nil, targetKVM) {
+			f = append(f, "kvm")
+			if targetKVM {
+				fmt.Println("in transit: this kernel's KVM clock was handed over on an earlier move; the receiver keeps its records")
+			}
+		}
 	}
 	if len(f) == 0 {
-		fmt.Println("in transit: nothing to correct, the receiver is the same platform")
+		fmt.Println("in transit: the receiver is the same platform")
 	}
-	return f
+	// What the kernel learned about its processor at boot, kept right on any
+	// receiver (procfix.go), and VMware's display driver kept from a device
+	// the receiver has not (display_linux.go): each says itself when there is
+	// nothing to do.
+	return append(f, "caps", "apicrate", "mcebanks", "msrs", "pciehp", "display", "gfpcount")
 }
 
 // ---- sender ----
 
 func send(to string, keep []string, fixes []string, clock string, repoint, copyd, ahead bool) error {
+	// last of all, wherever the system then runs (fwback.go)
+	defer func() {
+		for _, l := range fwBack(sysRun) {
+			fmt.Println(l)
+		}
+	}()
+	// F130: first of all, out of the service this program was started from.
+	// Letting go of the devices before the freeze stops the guest agent's
+	// service, and with it everything in that service's group (ownGroup).
+	if err := ownGroup(); err != nil {
+		return fmt.Errorf("this program cannot leave the service it was started from (%v): letting go of the devices "+
+			"before the freeze would stop that service, and this program with it; nothing was frozen", err)
+	}
+	var balloons []string
+	if ds, _ := filepath.Glob("/sys/bus/virtio/drivers/virtio_balloon/virtio*"); len(ds) > 0 {
+		for _, d := range ds {
+			if b, err := os.ReadFile(d + "/features"); err == nil {
+				balloons = append(balloons, string(b))
+			}
+		}
+	}
+	if why := balloonRefusal(release(), balloons); why != "" {
+		return errors.New(why + "; nothing was frozen")
+	}
+	if panicOnWarn() {
+		// Making the image prints a kernel warning on some kernels (EL10's
+		// 6.12: SNAPSHOT_CREATE_IMAGE calls pm_restore_gfp_mask with nothing
+		// restricted, 9 December 2026), and the move lets go of devices,
+		// where drivers warn too. Here a warning stops the system.
+		return errors.New("kernel: this system is set to stop at the first kernel warning (kernel.panic_on_warn = 1), " +
+			"and a move can print one; set it to 0 for the move (sysctl -w kernel.panic_on_warn=0) and back afterwards, " +
+			"or move the VM powered off; nothing was frozen")
+	}
 	here, err := readMemmap()
 	if err != nil {
 		return err
@@ -919,11 +1088,12 @@ func send(to string, keep []string, fixes []string, clock string, repoint, copyd
 	if err != nil {
 		return err
 	}
-	id, err := netIdentity()
+	id, err := netIdentity(tcp.IP)
 	if err != nil {
 		return err
 	}
-	h := hello{Map: formatMap(here), Release: release(), Flags: cpuFlags()}
+	h := hello{Map: formatMap(here), Release: release(), Flags: cpuFlags(), TscHz: tscHz(),
+		Windows: formatWindows(readPCIWindows())}
 	// The verdict port is opened now, while nothing is frozen: a port that
 	// cannot be had stops the move here, not after the image has left. The
 	// receiver is asked to reach it too (a firewall in the way would leave
@@ -965,7 +1135,26 @@ func send(to string, keep []string, fixes []string, clock string, repoint, copyd
 		if total > 64<<20 {
 			return fmt.Errorf("%d MiB of this system's memory is not memory on the receiver; nothing was frozen", total>>20)
 		}
-		if err := takeOutOfUse(g.gaps); err != nil {
+		// The crash kernel's reservation is never given back page by page;
+		// its end is, as a whole (crashres.go). The pages it gives back are
+		// taken out of use before the crash kernel is loaded again, whose
+		// programs would otherwise be handed them.
+		reload, err := crashOutOfTheWay(g.gaps)
+		if err != nil {
+			return fmt.Errorf("%w; nothing was frozen", err)
+		}
+		took, err := takeOutOfUse(g.gaps)
+		reload()
+		// On the other machine these addresses are not memory and stay out of
+		// use; wherever the system carries on here, they come back (memlogic.go).
+		defer func() {
+			if !arrivedElsewhere && len(took) > 0 {
+				unpoison, done := pageBack()
+				fmt.Println(giveBack(took, unpoison))
+				done()
+			}
+		}()
+		if err != nil {
 			return fmt.Errorf("%w; nothing was frozen", err)
 		}
 		fmt.Printf("memory: %d KiB here is not memory on the receiver; taken out of use here first\n", total>>10)
@@ -984,12 +1173,40 @@ func send(to string, keep []string, fixes []string, clock string, repoint, copyd
 		fmt.Printf("drivers for the receiver's %d devices asked for in advance; %d modules newly loaded\n",
 			len(targetDrivers), bytes.Count(after, []byte("\n"))-bytes.Count(before, []byte("\n")))
 	}
+	// Before anything freezes and before the disks are copied: the start-up
+	// image is part of the disk the new VM starts from (platform.go).
+	bootBack, bootDone, err := prepareBootImages(targetDrivers)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if arrivedElsewhere {
+			bootDone()
+		} else {
+			bootBack()
+		}
+	}()
 	var plan *storagePlan
 	var stay []string // with re-pointing: the controllers that stay attached all the way
 	if repoint {
 		if plan, err = planStorage(keep); err != nil {
 			return err
 		}
+		// systemd would unmount the plain mounts once their disks come back,
+		// and stop what needs them (F71, sdhold_linux.go)
+		letGoHold, herr := holdMounts(plan.mounts)
+		if herr != nil {
+			return herr
+		}
+		defer func() {
+			gone := plan.letGone || arrivedElsewhere
+			letGoHold(gone)
+			if gone { // the disks came back under numbers of their own (lvmetad.go)
+				for _, l := range lvmetadAgain(sysRun) {
+					fmt.Println(l)
+				}
+			}
+		}()
 		stay = keep
 		keep = append(append([]string(nil), keep...), plan.controllers()...) // those are let go later, once the mappings are held
 		fmt.Printf("storage: %d mappings will be held and re-pointed, %d plain mounts taken off and put back, resting on %d devices\n",
@@ -1006,6 +1223,26 @@ func send(to string, keep []string, fixes []string, clock string, repoint, copyd
 	if err != nil {
 		return err
 	}
+	movedNoACPI = ps.acpiOff
+	takeFirmware(ps) // the firmware's tables travel in this process's memory (fwcarry_linux.go)
+	if ps.acpiOff && targetPCIHP != "" {
+		fmt.Println("hot-plug: the new machine's PCI hot-plug will be answered by EnvMap once the system has arrived (it runs no ACPI program there)")
+	}
+	if err := displayRefusal(targetPlatform); err != nil {
+		return err
+	}
+	if err := kvmRefusal(); err != nil {
+		return err
+	}
+	if err := schedReady(); err != nil {
+		return err
+	}
+	// F105: pages the kernel would leave out of its image (carry.go)
+	carryPlan, carryBack, err := carrySplitPages()
+	if err != nil {
+		return err
+	}
+	defer carryBack()
 	for _, n := range ps.notes {
 		fmt.Println("in transit:", n)
 	}
@@ -1015,9 +1252,13 @@ func send(to string, keep []string, fixes []string, clock string, repoint, copyd
 		}
 		fmt.Println("clock source switched to", clock)
 	}
-	snap, err := syscall.Open("/dev/snapshot", syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
-	if err != nil {
+	// The snapshot device is only tried here, and held from just before the
+	// freeze (F90, below): opening it tells every driver a hibernation is on its
+	// way, and some hold locks from then on.
+	if probe, err := syscall.Open("/dev/snapshot", syscall.O_RDONLY|syscall.O_CLOEXEC, 0); err != nil {
 		return fmt.Errorf("/dev/snapshot: %w (this kernel does not offer the snapshot device, or hibernation is locked)", err)
+	} else {
+		syscall.Close(probe)
 	}
 	var ds *diskSession
 	var extra []int
@@ -1025,7 +1266,6 @@ func send(to string, keep []string, fixes []string, clock string, repoint, copyd
 		// The disks go first, while the system runs. The network card then stays
 		// until the frozen part has sent the last changes; it lets go of it itself.
 		if ds, err = copyDisks(to); err != nil {
-			syscall.Close(snap)
 			return err
 		}
 		if !repoint {
@@ -1050,7 +1290,6 @@ func send(to string, keep []string, fixes []string, clock string, repoint, copyd
 		f, err := ds.conn.(*net.TCPConn).File()
 		if err != nil {
 			ds.stop()
-			syscall.Close(snap)
 			return err
 		}
 		extra = append(extra, int(f.Fd()))
@@ -1060,7 +1299,6 @@ func send(to string, keep []string, fixes []string, clock string, repoint, copyd
 	if ahead {
 		// Memory last: it changes fastest.
 		if pre, err = sendAhead(to); err != nil {
-			syscall.Close(snap)
 			if ds != nil {
 				ds.stop()
 			}
@@ -1068,41 +1306,104 @@ func send(to string, keep []string, fixes []string, clock string, repoint, copyd
 		}
 		defer pre.close()
 	}
+	// Where every device is, before anything is let go of: they come back
+	// there (pciComeBack, and core.c's comeback while frozen).
+	pciWhere = pciPlaces()
+	movedCards = movingCards(cards(), id)
+	movedNet = netBefore("/sys", movedCards, sysRun) // what they carry, for after the arrival (netagain.go)
 	core := leavePlan(id, tcp.IP.To4().String(), tcp.Port, ps, plan, stay)
+	if consoleWaits(targetPlatform) {
+		core = append(core, "console wait\n"...) // F53: not back onto VMware's screen on arrival
+	}
 	for _, g := range outOfUse {
 		// the kernel saves a page out of use in the image all the same: the core leaves it out
 		core = append(core, []byte(fmt.Sprintf("removed %d %d\n", g.Start/page, g.End/page))...)
 	}
+	core = append(core, carryPlan...)
 	if ds != nil {
 		core = append(core, []byte(ds.planLines()+"letgo\n")...)
 	}
 	if pre != nil {
 		fd, err := syscall.Dup(int(pre.tableF.Fd()))
 		if err != nil {
-			syscall.Close(snap)
 			return err
 		}
 		core = append(core, []byte(pre.planLine(6+len(extra)))...)
 		extra = append(extra, fd)
 	}
-	// The console's cursor stops blinking until the move is over: VMware's
-	// display driver refuses the memory image while the console is drawn.
+	// The console's cursor stops blinking until the move is over: nothing
+	// draws on the screen while the system is frozen.
 	blink := "/sys/class/graphics/fbcon/cursor_blink"
 	if was, err := os.ReadFile(blink); err == nil && strings.TrimSpace(string(was)) != "0" {
 		os.WriteFile(blink, []byte("0"), 0o200)
 		defer os.WriteFile(blink, []byte(strings.TrimSpace(string(was))), 0o200)
 	}
 	defer quietSlots(stay)()
-	defer quietVMCI()()
-	defer quietConsole()()
-	if err := letGo(keep); err != nil {
-		syscall.Close(snap)
+	psBack, psSaid := quietPowerSupplies(ps.acpiOff || acpiOffAlready()) // powersupply.go
+	for _, l := range psSaid {
+		fmt.Println(l)
+	}
+	defer func() { psBack(arrivedElsewhere) }()
+	_, hadTools := os.Stat("/sys/module/vmw_vmci")
+	backVMCI0, verr := quietVMCI()
+	backVMCI := onceFunc(backVMCI0) // the stall guard may give the tools back first
+	defer backVMCI()
+	if verr != nil {
 		if ds != nil {
 			ds.stop()
 		}
-		os.WriteFile("/sys/bus/pci/rescan", []byte("1"), 0o200)
+		return verr
+	}
+	guard := guardFreeze(stallLimit, to, hadTools == nil, backVMCI, func(l string) {
+		fmt.Println(l)
+		toHostLog([]string{l}, sysRun) // EnvMap reads it there with no sign-in in the guest (hostlog.go)
+	}, realAfter)
+	guard.at(stepKVM)
+	backKVM, kerr := quietKVM()
+	defer backKVM()
+	if kerr != nil {
+		if ds != nil {
+			ds.stop()
+		}
+		return kerr
+	}
+	guard.at(stepCPUs)
+	defer cpusBack(cpusOnline()) // runs before KVM is loaded again (kvm.go)
+	guard.at(stepDisplay)
+	defer quietDisplay()() // before quietConsole: it notes the text console bound now
+	guard.at(stepConsole)
+	defer quietConsole()()
+	if repoint {
+		// The storage will be held and the disk controllers let go of before the
+		// image is taken, so the image must fit in memory as it is (memroom.go).
+		// This process pins its own memory first (as it does below), because what
+		// it pins is part of what the image copies.
+		syscall.Mlockall(syscall.MCL_CURRENT | syscall.MCL_FUTURE)
+		guard.at(stepMemory)
+		if err := roomForImage(); err != nil {
+			if ds != nil {
+				ds.stop()
+			}
+			return err
+		}
+	}
+	guard.at(stepLetGo)
+	// F130: if this program ends before the freeze, the devices come back (comeback.go)
+	stopWatch := watchComeBack()
+	defer stopWatch()
+	// F134: no interrupt on its way to another processor while its device
+	// lets it go (irqpause.go); the helper above lets irqbalance run again
+	// if this program ends first.
+	irqBack := pauseIRQBalance()
+	defer irqBack()
+	if err := letGo(keep); err != nil {
+		if ds != nil {
+			ds.stop()
+		}
+		pciRescan()
 		return err
 	}
+	guard.at(stepHandOff)
 	// If the frozen part is killed outright, the kernel thaws the system, and
 	// this process, which wakes with it, puts the storage back. It may have to
 	// do that with the root filesystem still held: nothing of it may be read
@@ -1120,15 +1421,13 @@ func send(to string, keep []string, fixes []string, clock string, repoint, copyd
 		// lets go of its own handle on it.
 		f, ferr := vln.File()
 		if ferr != nil {
-			syscall.Close(snap)
-			os.WriteFile("/sys/bus/pci/rescan", []byte("1"), 0o200)
+			pciRescan()
 			return ferr
 		}
 		fd, derr := syscall.Dup(int(f.Fd()))
 		f.Close()
 		if derr != nil {
-			syscall.Close(snap)
-			os.WriteFile("/sys/bus/pci/rescan", []byte("1"), 0o200)
+			pciRescan()
 			return derr
 		}
 		core = append(core, []byte(fmt.Sprintf("vfd %d\n", 6+len(extra)))...)
@@ -1136,10 +1435,67 @@ func send(to string, keep []string, fixes []string, clock string, repoint, copyd
 		vln.Close()
 		vln = nil
 	}
+	heard := -1
+	if plan != nil {
+		// What the frozen part learns of the disks once it holds them, for
+		// this process's own way back below (storagePlan.heard).
+		var pp [2]int
+		if syscall.Pipe2(pp[:], syscall.O_CLOEXEC|syscall.O_NONBLOCK) == nil {
+			core = append(core, []byte(fmt.Sprintf("prints %d\n", 6+len(extra)))...)
+			extra = append(extra, pp[1])
+			heard = pp[0]
+		}
+	}
+	// F90 (CentOS 7, real ESXi 8.0.3 host, 10 December 2026, M025d): opening
+	// the snapshot device tells the drivers a hibernation is coming, and
+	// VMware's display driver of that kernel (vmwgfx 2.15) then takes its
+	// buffer lock until the freeze. Switching its screen off needs that lock,
+	// so with the device opened first (as it was, before the disk copy) the
+	// switch waited for ever with the system running and its tools stopped.
+	// Opened here, after every step that may ask a driver for something, it
+	// is held only by the frozen part.
+	if err := guard.freezeNow(); err != nil {
+		pciRescan()
+		return err
+	}
+	snap, err := syscall.Open("/dev/snapshot", syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		pciRescan()
+		return fmt.Errorf("/dev/snapshot: %w; nothing was frozen", err)
+	}
+	froze = true
 	err = runCore("leave", snap, core, extra...)
+	stopWatch() // thawed here or arrived there: from now on this program brings the devices back itself
+	irqBack()
+	if heard >= 0 {
+		var said []byte
+		b := make([]byte, 4096)
+		for {
+			n, rerr := syscall.Read(heard, b)
+			if n <= 0 || rerr != nil {
+				break // the end, or nothing more yet: a helper of the core may still hold the pipe
+			}
+			said = append(said, b[:n]...)
+		}
+		syscall.Close(heard)
+		plan.heard(string(said))
+	}
+	// The frozen part ends well only on the other machine: everything this
+	// function put aside comes back there (the deferred calls above).
+	arrivedElsewhere = err == nil
+	thawedAt = time.Now()
+	if arrivedElsewhere {
+		// First, before the deferred give-backs: on Proxmox the guest agent
+		// starts by itself at the thaw, EnvMap takes the transfer card away as
+		// soon as it answers, and only the answerer can complete that hot-plug
+		// for a system that runs no ACPI program here. Started after them, it
+		// came 52 seconds after the thaw, once Proxmox had been asked four
+		// times (M018d, 10 December 2026).
+		startPCIHP()
+	}
 	if err != nil {
 		// Whatever was let go of before the failure comes back.
-		os.WriteFile("/sys/bus/pci/rescan", []byte("1"), 0o200)
+		pciRescan()
 	}
 	if ds != nil {
 		// Wherever this system now runs, the write tracing ends here, on the
@@ -1152,7 +1508,7 @@ func send(to string, keep []string, fixes []string, clock string, repoint, copyd
 	}
 	if err == errDied && plan != nil {
 		out("storage: putting back what the frozen part was holding\n")
-		os.WriteFile("/sys/bus/pci/rescan", []byte("1"), 0o200)
+		pciRescan()
 		if e := plan.release(); e != nil {
 			out("storage: " + e.Error() + "\n")
 		}

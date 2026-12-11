@@ -424,7 +424,7 @@
     .envtag.accent { color:var(--accent); border-color:var(--accent-ink);  background:var(--accent-wash); }
 
     /* big drill-down cards */
-    .hub-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:18px; }
+    .hub-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr)); gap:18px; }
     .hub-card { display:flex; align-items:center; gap:18px;
       background:var(--panel); border:1px solid var(--line);
       border-radius:18px; padding:26px 26px; color:var(--text);
@@ -925,13 +925,32 @@
     .kv { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
     details.adv summary { color:var(--accent-ink); }
     .sec-note { font-size:11.5px; color:var(--muted); margin-top:6px; }
-    .searchbox { position:relative; display:flex; align-items:center; }
+    /* The box is 300px (360px while typing) where there is room and gives way
+       where there is not: its width was the input's own, so on a phone the top
+       bar ran 290px past the screen on every page. Below 640px it takes a row
+       of its own, as wide as the screen. */
+    .searchbox { position:relative; display:flex; align-items:center;
+      flex:0 1 300px; min-width:140px; }
+    .searchbox:focus-within { flex-basis:360px; }
     .searchbox .mag { position:absolute; left:12px; color:var(--muted); font-size:15px; }
-    .searchbox input { width:300px; padding:7px 13px 7px 31px; border-radius:99px;
+    .searchbox input { width:100%; padding:7px 13px 7px 31px; border-radius:99px;
       border:1px solid var(--line); background:var(--panel2); color:var(--text);
       font-family:inherit; font-size:12.5px; }
     .searchbox input:focus { outline:none; border-color:var(--accent-ink);
-      box-shadow:0 0 0 3px rgba(91,141,239,.15); width:360px; }
+      box-shadow:0 0 0 3px rgba(91,141,239,.15); }
+    @media (max-width:820px) { .crumbs { flex-wrap:wrap; min-width:0; } }
+    @media (max-width:640px) {
+      .topbar { flex-wrap:wrap; padding:10px 16px; gap:10px 12px; }
+      .searchbox, .searchbox:focus-within { flex:1 1 100%; min-width:0; }
+      .topbar > form, .topbar .repo-chip { min-width:0; max-width:100%; }
+      /* the page under it: the same 16px sides (40px left a phone 295px),
+         and a page's own buttons go under its title instead of past the edge */
+      .content { padding:24px 16px; }
+      .page-head { flex-wrap:wrap; }
+      .page-head > * { min-width:0; max-width:100%; }
+      .page-head > div:not(:first-child) { flex-wrap:wrap; }
+      .flash { flex-wrap:wrap; }
+    }
     .navlink { color:var(--muted); font-size:12.5px; padding:6px 12px;
       border-radius:99px; border:1px solid var(--line); background:var(--panel2);
       white-space:nowrap; }
@@ -2541,7 +2560,7 @@
        below which the four stat blocks inside one card start to crowd, so this
        collapses to one per row on the narrow measure without a breakpoint. */
     .clustercards { display:grid; gap:14px;
-      grid-template-columns:repeat(auto-fit,minmax(560px,1fr)); }
+      grid-template-columns:repeat(auto-fit,minmax(min(560px,100%),1fr)); }
     .clustercards > .card { margin:0; }
     .clusterrow { display:grid;
       grid-template-columns:repeat(2,minmax(90px,auto)) repeat(2,minmax(180px,1fr));
@@ -3010,9 +3029,17 @@ dialog.psh { color-scheme:dark;
 .mg-tag { flex:none; font-size:11px; padding:2px 8px; border-radius:999px; border:1px solid var(--line);
   background:var(--overlay); color:var(--muted); white-space:nowrap; }
 .mg-tag.run { border-color:transparent; background:var(--accent-wash); color:var(--accent-ink); }
+a.mg-con { flex:none; display:grid; place-items:center; width:28px; height:28px; border-radius:8px;
+  border:1px solid var(--line); color:var(--muted); font-size:14px; line-height:1; text-decoration:none; }
+a.mg-con:hover { color:var(--accent-ink); border-color:var(--accent-ink); background:var(--overlay); }
+a.mg-con:focus-visible { outline:2px solid var(--accent-ink); outline-offset:1px; }
+a.mg-con[aria-disabled=true] { opacity:.45; cursor:not-allowed; }
+a.mg-con[aria-disabled=true]:hover { color:var(--muted); border-color:var(--line); background:none; }
+a.mg-link[aria-disabled=true] { color:var(--faint); cursor:not-allowed; text-decoration:none; }
 .mg-empty { margin:auto 0; padding:28px 14px; text-align:center; font-size:13px; color:var(--muted); overflow-wrap:anywhere; }
 .mg-empty.err { color:var(--danger-ink); }
-.mg-ghost { cursor:default; border:1px dashed var(--accent-ink); animation:mvpulse 1.6s ease-in-out infinite; }
+.mg-ghost { cursor:default; border:1px dashed var(--accent-ink); }
+.mg-ghost > :not(.mg-con) { animation:mvpulse 1.6s ease-in-out infinite; }
 .mg-ghost:hover { background:transparent; }
 .mg-mid { display:flex; flex-direction:column; align-items:center; gap:12px; padding-top:128px; text-align:center; }
 button.mg-arrow { width:64px; height:64px; padding:0; border-radius:50%; display:grid; place-items:center;
@@ -3042,6 +3069,7 @@ a.mg-link { font-size:12px; color:var(--accent-ink); }
 .mg-field > .hint[data-tone=warn] { color:var(--warn-ink); }
 .mg-field > .hint[data-tone=err] { color:var(--danger-ink); }
 .mg-field input, .mg-field .dd, .mg-field select { width:100%; }
+.mg-kept { grid-column:1 / -1; margin:0; font-size:13px; }
 .mg-signin { grid-column:1 / -1; display:flex; flex-direction:column; gap:10px; padding:12px 14px;
   border:1px solid var(--line); border-radius:10px; background:var(--overlay); }
 .mg-signin-say { margin:0; font-size:13px; line-height:1.45; }
@@ -3091,7 +3119,7 @@ button.mg-x:hover { color:var(--text); filter:none; }
 .mg-track[data-tone=bad] .mg-last { color:var(--danger-ink); }
 @media (prefers-reduced-motion: reduce) {
   .mg-fill, .mg-chip, button.mg-arrow { transition:none; }
-  .mg-ghost, .mg-chip-dot { animation:none; }
+  .mg-ghost > *, .mg-chip-dot { animation:none; }
 }
 @media (max-width: 900px) {
   .mg { grid-template-columns:minmax(0, 1fr); }

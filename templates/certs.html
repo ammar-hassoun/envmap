@@ -20,14 +20,19 @@
           {% if o.domains|length > 1 %}<span class="sub">+{{ o.domains|length - 1 }} more</span>{% endif %}</td>
         <td class="nowrap">
           <span class="{{ {'ready':'pill-success', 'failed':'pill-failed', 'cancelled':'pill-cancelled',
-                           'awaiting_dns':'pill-pending'}.get(o.status, 'pill-running') }}">{{ o.state_label }}</span></td>
+                           'awaiting_dns':'pill-pending'}.get(o.status, 'pill-running') }}">{{ o.state_label }}</span>
+          {% if o.replaced_by %}<br><span class="sub">replaced by a renewal</span>
+          {% elif o.renewal_error %}<br><span class="ap-mini bad" title="{{ o.renewal_error }}">⚠ renewal failed</span>
+          {% elif o.auto_on %}<br><span class="ap-mini">↻ renews by itself</span>
+          {% elif o.status == 'ready' and o.renew_due %}<br><span class="ap-mini warn">renewal needs you</span>{% endif %}</td>
         <td class="nowrap">{% if o.days_left is not none %}
             <span style="color:{{ 'var(--warn-ink)' if o.expiring else 'inherit' }};">{{ o.days_left }} days</span><br>
             <span class="sub" style="font-size:11px;">{{ o.expires_on }}</span>
             {% elif o.status == 'awaiting_dns' %}<span class="sub">records not pasted yet</span>
             {% else %}<span class="sub">—</span>{% endif %}</td>
         <td class="nowrap"><span class="sub">{{ o.key_desc }}</span></td>
-        <td class="nowrap"><span class="sub">{{ o.facts.issuer or o.ca_label }}</span></td>
+        <td class="nowrap"><span class="sub">{{ o.facts.issuer or o.ca_label }}</span>
+          {% if o.watch %}<br><span class="ap-mini bad" title="{{ o.watch.reason }}">⚑ {{ o.watch.label }}: on the CA watch list</span>{% endif %}</td>
         <td class="act"><a class="btn btn-ghost" style="padding:4px 14px;font-size:11.5px;"
              href="/certs?id={{ o.id }}">Open</a></td>
       </tr>
@@ -152,6 +157,80 @@
 {% endif %}
 
 {% if not order.external %}
+{#- RENEWAL: who renews this, and when. The verdict comes with its reason —
+    "renews by itself" names the DNS token that makes it true, and "renewal
+    needs you" names what is missing — because a switch that says "on" for a
+    certificate nothing can renew is the most dangerous thing this page could
+    show. A failure is drawn here until somebody retries or turns it off. -#}
+<div class="card ap-card {{ 'ap-bad' if order.renewal_error }}" id="renewal">
+  <div class="card-h">Renewal
+    <span class="hint">{% if order.renew_basis == 'ari' %}timed by the CA's renewal info
+      {% else %}due when a third of its life is left{% endif %}</span></div>
+  <div class="card-b">
+    {% if order.replaced_by %}
+    <p class="ap-line ok">✓ Renewed — this certificate has been replaced by
+      <a href="/certs?id={{ order.replaced_by }}">the newer one</a>, and is no
+      longer counted on the Expiry radar.</p>
+    {% else %}
+    {% if order.renewal_error %}
+    <div class="ap-fail" role="alert">
+      <b>⚠ Automatic renewal failed{% if order.renewal_failed_on %} on {{ order.renewal_failed_on }}{% endif %}.</b>
+      <span>{{ order.renewal_error }}</span>
+      <span class="sub">{% if order.renewal_gave_up %}It has stopped trying after
+        {{ order.renewal_attempts }} attempts — this needs you.{% elif order.renewal_next_try %}It
+        will try again on {{ order.renewal_next_try }}, and this stays here until
+        a renewal succeeds or somebody deals with it.{% endif %}
+        {% if order.renewal_child %}<a href="/certs?id={{ order.renewal_child }}">The failed order</a>.{% endif %}</span>
+    </div>
+    {% endif %}
+    <div class="ap-grid">
+      <div class="field-row"><label>renews</label>
+        <div>{% if order.auto_on %}<span class="pill-success">by itself</span>
+             {% if order.auto_by %}<span class="sub">turned on by {{ order.auto_by }}</span>{% endif %}
+             {% else %}<span class="pill-pending">needs you</span>{% endif %}</div></div>
+      <div class="field-row"><label>{{ 'due since' if order.renew_due else 'due from' }}</label>
+        <div>{{ order.renew_on or '—' }}
+          {% if order.renew_basis == 'ari' %}<span class="sub">the CA's suggested time{% if order.ari_window %},
+            inside {{ order.ari_window[0] }} – {{ order.ari_window[1] }}{% endif %}</span>
+          {% if order.ari_explain %}<a class="sub" href="{{ order.ari_explain }}" target="_blank" rel="noopener noreferrer">why</a>{% endif %}
+          {% else %}<span class="sub">a third of its lifetime left{% if order.ari_error %} · {{ order.ari_error }}{% endif %}</span>{% endif %}
+        </div></div>
+      {% if order.renewal_state == 'renewing' and order.renewal_child %}
+      <div class="field-row"><label>now</label>
+        <div><a href="/certs?id={{ order.renewal_child }}">renewing — open the new order</a></div></div>
+      {% endif %}
+      {% if autopilot %}
+      <div class="field-row"><label>{{ 'DNS token' if autopilot.ok else 'why' }}</label>
+        <div>{% if autopilot.ok %}{{ autopilot.why }}{% else %}Renewal needs you:
+          {{ autopilot.why }}.{% endif %}</div></div>
+      {% endif %}
+    </div>
+    <div class="ap-acts">
+      {% if order.auto_on %}
+        {% if order.renewal_error %}
+        <form method="post" action="/certs/{{ order.id }}/retry" data-once>
+          <button class="btn" type="submit">↻ Retry the renewal now</button>
+        </form>
+        {% endif %}
+        <form method="post" action="/certs/{{ order.id }}/auto" data-once>
+          <input type="hidden" name="on" value="0">
+          <button class="btn btn-ghost" type="submit">Turn off renewing by itself</button>
+        </form>
+      {% elif autopilot and autopilot.ok %}
+        <form method="post" action="/certs/{{ order.id }}/auto" data-once>
+          <input type="hidden" name="on" value="1">
+          <button class="btn" type="submit">Renew by itself</button>
+        </form>
+      {% else %}
+        <button class="btn" type="button" disabled
+                title="renewal needs you: {{ autopilot.why if autopilot else 'this certificate cannot renew by itself' }}">Renew by itself</button>
+      {% endif %}
+    </div>
+    {% endif %}
+  </div>
+</div>
+
+{% if not order.replaced_by %}
 <div class="card">
   <div class="card-h">Renew
     <span class="hint">a new certificate for the same names — new DNS records
@@ -168,6 +247,7 @@
     </form>
   </div>
 </div>
+{% endif %}{# /not replaced #}
 {% endif %}{# /not external — renewal is the provider's process, not ours #}
 {% endif %}
 
@@ -342,7 +422,7 @@
 {# ── the names, and what the order is made of ── #}
 <div class="card">
   <div class="card-h">This order</div>
-  <div class="card-b" style="padding-top:4px;">
+  <div class="card-b ap-grid" style="padding-top:4px;">
     <div class="field-row"><label>domains</label>
       <div>{% for d in order.domains %}<code class="tagcode">{{ d }}</code>{% endfor %}</div>
     </div>
@@ -350,6 +430,13 @@
       <div>{{ order.ca_label }} <span class="sub">{{ order.ca }}</span></div></div>
     <div class="field-row"><label>private key</label>
       <div>{{ order.key_desc }}</div></div>
+    {% if order.issuer %}
+    <div class="field-row"><label>issued by</label>
+      <div>{{ order.issuer }}{% if order.issuer_org %} <span class="sub">{{ order.issuer_org }}</span>{% endif %}
+        {% if order.watch %}<div class="ap-watch">⚑ {{ order.watch.reason }} ·
+          <a href="{{ order.watch.link }}" target="_blank" rel="noopener noreferrer">the announcement</a></div>{% endif %}
+      </div></div>
+    {% endif %}
     {% if order.facts.serial %}
     <div class="field-row"><label>serial</label>
       <div><code>{{ order.facts.serial }}</code></div></div>
@@ -660,10 +747,39 @@
 </div>
 
 {% if soon %}
-<div class="flash err">⚠ {{ soon|length }} certificate{{ 's' if soon|length != 1 }}
-  expire{{ '' if soon|length != 1 else 's' }} within 30 days:
-  {% for o in soon %}<a href="/certs?id={{ o.id }}">{{ o.domains[0] }}</a>
-    ({{ o.days_left }}d){{ ', ' if not loop.last }}{% endfor %}</div>
+{# One wrapper inside the flash: .flash is a flex row, so loose text and links
+   each became a column and the names broke into a ragged grid. Soonest first,
+   capped, red only when one is a week or less away. #}
+{% set soonest = soon | sort(attribute='days_left') %}
+{% set urgent = soonest[0].days_left <= 7 %}
+<div class="flash {{ 'err' if urgent else 'warn' }} cert-soon">
+  <span class="cs-ico" aria-hidden="true">⚠</span>
+  <div class="cs-body">
+    <div class="cs-title">{{ soon|length }} certificate{{ 's' if soon|length != 1 }}
+      expire{{ '' if soon|length != 1 else 's' }} within 30 days</div>
+    <div class="cs-list">
+      {% for o in soonest[:8] %}<a class="cs-chip{{ ' cs-hot' if o.days_left <= 7 }}" href="/certs?id={{ o.id }}"
+         title="{{ o.domains[0] }}"><span class="cs-name">{{ o.domains[0] }}</span><b>{{ o.days_left }}d</b></a>{% endfor %}
+      {% if soon|length > 8 %}<a class="cs-more" href="/certs?sec=expiring">and {{ soon|length - 8 }} more →</a>{% endif %}
+    </div>
+  </div>
+</div>
+<style>
+  .cert-soon { align-items:flex-start; flex-wrap:nowrap; }
+  .cert-soon .cs-ico { line-height:1.5; }
+  .cert-soon .cs-body { flex:1 1 auto; min-width:0; }
+  .cert-soon .cs-title { font-weight:600; color:var(--text); margin-bottom:8px; }
+  .cert-soon .cs-list { display:flex; flex-wrap:wrap; gap:6px 8px; align-items:center; }
+  .cert-soon .cs-chip { display:inline-flex; align-items:center; gap:7px; max-width:100%;
+    padding:3px 4px 3px 10px; border-radius:999px; font-size:12.5px; text-decoration:none;
+    background:var(--panel); border:1px solid var(--line); color:var(--text); }
+  .cert-soon .cs-chip:hover { border-color:var(--accent); }
+  .cert-soon .cs-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+  .cert-soon .cs-chip b { flex:none; font-size:11.5px; font-weight:600; padding:1px 7px;
+    border-radius:999px; background:color-mix(in srgb, var(--warn) 18%, transparent); }
+  .cert-soon .cs-chip.cs-hot b { background:color-mix(in srgb, var(--danger) 20%, transparent); }
+  .cert-soon .cs-more { font-size:12.5px; }
+</style>
 {% endif %}
 {{ certtable(orders) }}
 
@@ -675,6 +791,25 @@
 {% endif %}
 
 <style>
+  .ap-card.ap-bad { border-color:var(--danger-line); }
+  .ap-line { margin:0; font-size:13px; }
+  .ap-fail { display:flex; flex-direction:column; gap:4px; padding:11px 14px;
+    margin-bottom:12px; border:1px solid var(--danger-line);
+    background:var(--danger-wash); border-radius:10px; font-size:12.5px;
+    overflow-wrap:anywhere; }
+  .ap-fail b { color:var(--danger-ink); }
+  .ap-grid .field-row > div { overflow-wrap:anywhere; }
+  .ap-fail .sub { margin:0; font-size:12px; }
+  /* On a phone the label column took half the width and wrapped a date into
+     eight lines; the label goes above its value instead. */
+  @media (max-width:640px) {
+    .ap-grid .field-row { grid-template-columns:1fr; gap:2px; }
+  }
+  .ap-acts { display:flex; gap:10px; flex-wrap:wrap; margin-top:12px; }
+  .ap-mini { font-size:11px; color:var(--ok-ink); white-space:nowrap; }
+  .ap-mini.warn { color:var(--warn-ink); }
+  .ap-mini.bad { color:var(--danger-ink); }
+  .ap-watch { margin-top:4px; font-size:12px; color:var(--danger-ink); }
   .pickrow { display:flex; gap:11px; align-items:flex-start; padding:11px 13px;
     border:1px solid var(--line2); border-radius:11px; margin-bottom:8px;
     cursor:pointer; }

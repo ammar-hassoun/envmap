@@ -1,0 +1,243 @@
+{#- The AI agents tab: an agent is a name owned by a person, with its own
+    token for /mcp, a list of exact SSH targets (each with an optional allow
+    list), an expiry and an off switch. See app/pam_agents.py. Nothing here
+    runs a model: the agent is the person's own client on their own machine. -#}
+<style>
+  .ag-grid { display:grid; gap:14px; }
+  .ag-card .card-h { flex-wrap:wrap; gap:8px; }
+  .ag-meta { display:flex; flex-wrap:wrap; gap:6px 16px; font-size:12.5px;
+    color:var(--muted); }
+  .ag-meta b { color:var(--text); font-weight:600; }
+  .ag-tgt { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);
+    gap:10px 16px; padding:11px 0; border-top:1px solid var(--line); }
+  .ag-tgt:first-child { border-top:0; }
+  .ag-tgt textarea { width:100%; min-height:62px; font-family:var(--mono, monospace);
+    font-size:12.5px; box-sizing:border-box; }
+  .ag-tgt .tname { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .ag-actions { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .ag-new { display:grid; gap:12px; }
+  .ag-new .chk { display:flex; flex-wrap:wrap; gap:6px 16px; max-height:260px; overflow-y:auto;
+    padding:10px 12px; border:1px solid var(--line); border-radius:10px; }
+  .ag-pick { display:grid; gap:8px; min-width:0; }
+  .ag-pick-bar { display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  .ag-pick-bar input { flex:1 1 220px; max-width:360px; min-width:0; box-sizing:border-box; }
+  .ag-new .chk label[hidden] { display:none; }
+  .ag-new .chk { overflow-x:hidden; }
+  .ag-new .chk label { flex-wrap:wrap; min-width:0; max-width:100%; overflow-wrap:anywhere; }
+  @media (max-width:640px) {
+    /* label above field on a phone: side by side left the target names 90px */
+    .ag-new .field-row { grid-template-columns:minmax(0,1fr); gap:6px; }
+    .ag-new .field-row input[type=text], .ag-new .ag-pick-bar input { max-width:none !important; width:100%; }
+  }
+  .ag-new .chk label { display:flex; gap:6px; align-items:center; font-size:13px; }
+  .ag-fresh { border:1px solid var(--ok-line); border-radius:14px;
+    background:color-mix(in srgb, var(--ok) 9%, transparent);
+    padding:16px 18px; margin-bottom:14px; }
+  .ag-fresh h3 { margin:0 0 4px; font-size:14px; color:var(--ok-ink); }
+  .ag-secret { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin:10px 0; }
+  .ag-secret code, .ag-fresh pre { flex:1 1 260px; min-width:0; font-size:12.5px;
+    background:var(--panel); border:1px solid var(--ok-line); border-radius:9px;
+    padding:10px 13px; overflow-wrap:anywhere; white-space:pre-wrap; margin:0; }
+  .ag-copy { border:1px solid var(--line); background:var(--panel); color:var(--muted);
+    border-radius:8px; padding:5px 10px; font-size:12px; cursor:pointer; }
+  .ag-copy.done { color:var(--ok-ink); border-color:var(--ok-line); }
+  @media (max-width: 640px) { .ag-tgt { grid-template-columns:minmax(0,1fr); } }
+</style>
+
+{% if not ag.allowed %}
+<div class="flash">AI agents are switched off on this installation. An
+  administrator turns them on in
+  {% if may('settings') %}<a href="/settings/pam#agents">Settings → Privileged Access</a>{% else %}Settings → Privileged Access{% endif %}.
+  Live connections must be on as well.</div>
+{% endif %}
+
+{% if ag.new %}
+<div class="ag-fresh" id="fresh">
+  <h3>{{ glyph('circle-check', 15) }} {{ ag.new.name }} is ready: copy its token now</h3>
+  <p class="sec-note" style="margin:0;">It is stored hashed, so this page cannot
+    show it again. Lost it? Delete the agent and make another.</p>
+  <div class="ag-secret">
+    <code>{{ ag.new.secret }}</code>
+    <button type="button" class="ag-copy" data-agcopy="{{ ag.new.secret }}">copy token</button>
+  </div>
+  <div class="sec-note" style="margin:8px 0 4px;">Claude Code, one line in a terminal:</div>
+  <div class="ag-secret">
+    <pre>{{ ag.new_cmd }}</pre>
+    <button type="button" class="ag-copy" data-agcopy="{{ ag.new_cmd }}">copy</button>
+  </div>
+  <div class="sec-note" style="margin:4px 0 0;">Any MCP client works: it is
+    <code>{{ ag.endpoint }}</code> with the header
+    <code>Authorization: Bearer &lt;token&gt;</code>. The agent gets two tools,
+    <b>pam_exec</b> and <b>pam_targets</b>, and nothing else.</div>
+</div>
+{% endif %}
+
+<div class="ag-grid">
+<div class="card">
+  <div class="card-h">AI agents
+    <span class="hint">your own AI client runs one command at a time on the
+      SSH targets you give it, after your yes, recorded. EnvMap runs no model.</span></div>
+  <div class="card-b ag-meta">
+    <span>window at most <b>{{ ag.limits.agent_max_window }} min</b></span>
+    <span><b>{{ ag.limits.agent_rate }}</b> commands a minute per agent</span>
+    <span>output cut at <b>{{ ag.limits.agent_output_kb }} KiB</b></span>
+    <span><b>{{ ag.limits.agent_timeout }} s</b> a command</span>
+    <span>one command at a time per target</span>
+  </div>
+</div>
+
+{% for a in ag.agents %}
+<div class="card ag-card" id="{{ a.id }}">
+  <div class="card-h">
+    <b>{{ a.name }}</b>
+    {% if a.state == 'on' %}<span class="pill-success">on</span>
+    {% elif a.state == 'off' %}<span class="pill-failed">switched off</span>
+    {% else %}<span class="pill-unknown">expired</span>{% endif %}
+    <span class="hint">owner {{ a.owner_email }}</span>
+    <span style="flex:1"></span>
+    <div class="ag-actions">
+      {#- THE KILL SWITCH is one click, no dialog: stopping must never be
+          slower than starting. -#}
+      {% if a.state == 'on' %}
+      <form method="post" action="/pam/agents/{{ a.id }}/off" style="display:inline;">
+        <button class="abtn danger" type="submit"
+          title="refuse its next call, close its windows, stop a command it is running">switch off</button>
+      </form>
+      {% elif a.state == 'off' and a.may_manage %}
+      <form method="post" action="/pam/agents/{{ a.id }}/on" style="display:inline;">
+        <button class="abtn go" type="submit">switch on</button>
+      </form>
+      {% endif %}
+      {% if a.may_manage %}
+      <form method="post" action="/pam/agents/{{ a.id }}/delete" data-del="the agent {{ a.name }} and its token" style="display:inline;">
+        <button class="abtn danger" type="submit">delete</button>
+      </form>{% endif %}
+    </div>
+  </div>
+  <div class="card-b ag-meta" style="border-bottom:1px solid var(--line);">
+    <span>token <b>…{{ a.tail }}</b></span>
+    <span>expires <b>{{ a.expires }}</b></span>
+    <span>made <b>{{ a.created[:10] }}</b></span>
+    <span>last call <b>{{ (a.last_used or 'never')|replace('T', ' ')|replace('Z', '') }}</b></span>
+    <span><b>{{ a.calls }}</b> call{{ 's' if a.calls != 1 }}</span>
+    {% if a.disabled_by %}<span>switched off by <b>{{ a.disabled_by }}</b> {{ a.disabled_at|replace('T', ' ')|replace('Z', '') }}</span>{% endif %}
+  </div>
+  <form method="post" action="/pam/agents/{{ a.id }}/targets" class="card-b">
+    <fieldset {% if not a.may_manage %}disabled title="only its owner or an administrator changes it"{% endif %}
+              style="border:0;padding:0;margin:0;min-width:0;">
+    {% for t in a.targets %}
+    <div class="ag-tgt">
+      <div>
+        <div class="tname">
+          <label style="display:flex;gap:6px;align-items:center;">
+            <input type="checkbox" name="keep" value="{{ t.id }}" checked>
+            <b>{{ t.name }}</b></label>
+          {% if t.is_prod %}<span class="badge" style="color:var(--danger-ink);">production</span>{% endif %}
+        </div>
+        <div class="sec-note" style="margin:4px 0 0;">
+          {% if t.window_left %}window open, <b>{{ t.window_left }} min</b> left
+          {% else %}no window open: its next command asks you{% endif %}</div>
+      </div>
+      <div>
+        <textarea name="prefixes_{{ t.id }}" placeholder="allow list, one prefix a line, e.g.&#10;systemctl status&#10;journalctl"
+                  aria-label="allow list for {{ t.name }}">{{ t.prefixes|join('\n') }}</textarea>
+        <div class="sec-note" style="margin:2px 0 0;">{% if t.prefixes %}Inside a
+          window these run without asking; any other command asks for itself.{% else %}No
+          allow list: inside a window, any command runs.{% endif %}</div>
+      </div>
+    </div>
+    {% else %}
+    <div class="dim">No targets: give it one below.</div>
+    {% endfor %}
+    {% set have = a.targets|map(attribute='id')|list %}
+    <div class="ag-actions" style="margin-top:10px;">
+      <select name="add" aria-label="give it another target">
+        <option value="">give it another target…</option>
+        {% for t in ag.targets if t.id not in have %}
+        <option value="{{ t.id }}">{{ t.name }}{{ ' (production)' if t.is_prod }}</option>
+        {% endfor %}
+      </select>
+      <button class="btn btn-ghost tbtn" type="submit">Save</button>
+    </div>
+    </fieldset>
+  </form>
+</div>
+{% endfor %}
+
+<div class="card">
+  <div class="card-h">New agent
+    <span class="hint">it can only ever reach targets you may connect to, and
+      only after your yes</span></div>
+  {% if not ag.may_create %}
+  <div class="card-b dim">An agent can only do what its owner may, and your
+    roles do not include “Privileged Access: connect”.</div>
+  {% elif not ag.targets %}
+  <div class="card-b dim">There is no SSH target you may connect to yet.</div>
+  {% else %}
+  <form method="post" action="/pam/agents/new" class="card-b ag-new">
+    <fieldset {% if not ag.allowed %}disabled title="AI agents are switched off on this installation"{% endif %}
+              style="border:0;padding:0;margin:0;min-width:0;display:grid;gap:12px;">
+    <div class="field-row"><label for="agName">name</label>
+      <div><input id="agName" type="text" name="name" maxlength="48" required
+                  placeholder="for example laptop-claude" style="max-width:320px;"></div></div>
+    <div class="field-row"><label for="agDays">lasts</label>
+      <div><select id="agDays" name="days">
+        {% for d in ag.days %}<option value="{{ d }}" {% if d == ag.default_days %}selected{% endif %}>{{ d }} day{{ 's' if d != 1 }}</option>{% endfor %}
+      </select></div></div>
+    <div class="field-row"><label for="agFind">targets</label>
+      <div class="ag-pick">
+        {# A real estate has dozens of targets: find by typing, and keep the
+           ticked ones countable when the search hides them. #}
+        <div class="ag-pick-bar">
+          <input id="agFind" type="search" placeholder="search {{ ag.targets|length }} targets…"
+                 autocomplete="off" data-nosave aria-controls="agChk">
+          <span class="hint" id="agPicked" aria-live="polite">none ticked</span>
+        </div>
+        <div class="chk" id="agChk">
+          {% for t in ag.targets %}
+          <label data-name="{{ t.name|lower }}"><input type="checkbox" name="targets" value="{{ t.id }}"> {{ t.name }}{% if t.is_prod %} <span class="badge">production</span>{% endif %}</label>
+          {% endfor %}
+          <div class="dim ag-none" hidden>No target matches.</div>
+        </div>
+      </div></div>
+    <div><button class="btn" type="submit">Make the agent</button></div>
+    </fieldset>
+  </form>
+  {% endif %}
+</div>
+</div>
+
+<script nonce="{{ csp_nonce() }}">
+/* Target search on the New agent form: hides by name, never unticks, so a
+   ticked target hidden by the search still goes with the form. */
+(function () {
+  var f = document.getElementById('agFind'), box = document.getElementById('agChk');
+  if (!f || !box) return;
+  var rows = box.querySelectorAll('label[data-name]'), none = box.querySelector('.ag-none'),
+      out = document.getElementById('agPicked');
+  function count() {
+    var n = box.querySelectorAll('input[name=targets]:checked').length;
+    out.textContent = n ? n + ' ticked' : 'none ticked';
+  }
+  f.addEventListener('input', function () {
+    var q = f.value.trim().toLowerCase(), shown = 0;
+    rows.forEach(function (r) {
+      var hit = !q || r.getAttribute('data-name').indexOf(q) !== -1;
+      r.hidden = !hit; if (hit) shown++;
+    });
+    none.hidden = shown !== 0;
+  });
+  f.addEventListener('keydown', function (e) { if (e.key === 'Enter') e.preventDefault(); });
+  box.addEventListener('change', count);
+  count();
+})();
+/* Copy the one-time token or the connect line. Delegated, no inline handler. */
+document.addEventListener('click', function (e) {
+  var b = e.target.closest && e.target.closest('[data-agcopy]');
+  if (!b) return;
+  var v = b.getAttribute('data-agcopy');
+  (navigator.clipboard ? navigator.clipboard.writeText(v) : Promise.reject())
+    .then(function () { b.classList.add('done'); b.textContent = 'copied'; })
+    .catch(function () { b.textContent = 'select and copy'; });
+});
+</script>

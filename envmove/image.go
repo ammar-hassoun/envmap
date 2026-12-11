@@ -127,6 +127,9 @@ func physPages() (uint64, error) {
 	return total, nil
 }
 
+// firstPage is where memory a kernel saves can start (see uncovered).
+const firstPage = 0x1000
+
 // endOfMemory is the other way kernels have counted "total memory": the page
 // number just past the last memory range, holes included. Kernels before 3.11
 // (Red Hat 7's among them) compare this instead of the pages present.
@@ -141,13 +144,22 @@ func endOfMemory(m []region) uint64 {
 }
 
 // uncovered lists the parts of the sender's memory that are not memory here.
+//
+// The sender's first page is never one of them. The firmware's map calls it
+// memory, but every x86 kernel takes it back as the BIOS's at boot
+// (trim_bios_range) and registers it as not to be saved ("PM: hibernation:
+// Registered nosave memory: [mem 0x00000000-0x00000fff]"), so no image holds
+// it and the receiver needs nothing there. VMware's UEFI firmware keeps that
+// page as ACPI NVS, so every running system from Proxmox (OVMF: memory) was
+// refused for it, or asked to take out of use a page its kernel had never
+// used ("input/output error"), on 9 December 2026.
 func uncovered(from, here []region) []region {
 	var out []region
 	for _, r := range from {
-		if r.Type != 1 {
+		if r.Type != 1 || r.End < firstPage {
 			continue
 		}
-		at := r.Start
+		at := max(r.Start, firstPage)
 		for at <= r.End {
 			var hit *region
 			for i := range here {

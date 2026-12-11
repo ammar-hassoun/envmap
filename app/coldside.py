@@ -58,6 +58,7 @@ P = pveops
 q = moveside.sh_quote
 HELPER_MB = 1024
 ESXI_UNITS = [u for u in range(16) if u != 7]      # the places on one SCSI controller
+ESXI_CTRL = {"pvscsi": "ParaVirtualSCSIController", "sata": "VirtualAHCIController", "ide": "VirtualIDEController"}
 PVE_UNITS = 31
 _VOLUME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*:[A-Za-z0-9][A-Za-z0-9._/-]*$")
 _FILE = re.compile(r"^\[[^\]\r\n]+\] [^\r\n\"]+\.vmdk$")
@@ -142,7 +143,8 @@ def target(dst, facts: dict, *, name: str, storage: str, nets: list[dict], plan:
     if dst.flavor == "proxmox":
         if facts["flavor"] == "proxmox":
             spec, where = moveside.pve_spec(facts, "proxmox", name=re.sub(r"[^A-Za-z0-9.-]", "-", name),
-                                            storage=storage, nets=nets, transfer=None, iso=None)
+                                            storage=storage, nets=nets, transfer=None, iso=None,
+                                            root=moveside.pve_root(dst.conn))
             keys = [d["key"] for d in facts["disks"]]
         else:
             spec, where, keys = pve_like_esxi(facts, name=re.sub(r"[^A-Za-z0-9.-]", "-", name),
@@ -173,9 +175,10 @@ def target(dst, facts: dict, *, name: str, storage: str, nets: list[dict], plan:
         ctrl = {c["key"]: (c["type"], int(c.get("bus") or 0)) for c in d["controllers"]}
         have = {(*ctrl.get(x["controller"], ("", 0)), int(x.get("unit") or 0)): x.get("file") or "" for x in d["disks"]}
         wheres = []
+        like = None if facts["flavor"] == "esxi" else moveside.esxi_from_pve(facts)
         for i, s in enumerate(facts["disks"]):
-            at = (s.get("ctrl", ""), int(s.get("bus") or 0), int(s.get("unit") or 0)) if facts["flavor"] == "esxi" \
-                else ("ParaVirtualSCSIController", 0, ESXI_UNITS[i])
+            at = (s.get("ctrl", ""), int(s.get("bus") or 0), int(s.get("unit") or 0)) if like is None \
+                else (ESXI_CTRL[like["disk"]], *like["places"][i])
             if not have.get(at):
                 raise VirtError(f"the host made the new VM without its disk {i + 1}")
             wheres.append(have[at])
@@ -191,6 +194,59 @@ def target(dst, facts: dict, *, name: str, storage: str, nets: list[dict], plan:
 
 PVE_NIC_LIKE = {"VirtualVmxnet3": "vmxnet3", "VirtualE1000e": "e1000e", "VirtualE1000": "e1000"}
 
+# VMware's guest OS id → Proxmox's OS type, which sets the Hyper-V
+# enlightenments Windows is given. VMware names a Windows by the release it
+# followed: windows2019srvNext is Server 2022, windows2022srvNext Server 2025
+# (10 December 2026: a Server 2025 VM was given win10, Proxmox's type for
+# 2016/2019). First match wins.
+PVE_OSTYPE = (("windows11", "win11"), ("windows2022srv", "win11"), ("windows2019srvnext", "win11"),
+              ("windows2019srv", "win10"), ("windows9", "win10"), ("windows8", "win8"),
+              ("windows7", "win7"), ("winlonghorn", "w2k8"), ("winvista", "wvista"), ("winnet", "w2k3"),
+              ("winxp", "wxp"), ("win2000", "w2k"), ("win", "win11"), ("solaris", "solaris"),
+              ("otherlinux", "l26"), ("other", "other"), ("freebsd", "other"), ("darwin", "other"))
+
+
+def pve_ostype(guest_id: str) -> str:
+    g = str(guest_id or "").lower()
+    return next((t for start, t in PVE_OSTYPE if g.startswith(start)), "l26" if g else "other")
+
+
+def windows_take(dst_flavor: str, facts: dict) -> dict:
+    """What the new host's helper is told to leave a Windows moved to the other
+    hypervisor (envmove/wincarry.go, envmove/winhive.go); empty for anything
+    else. Windows sees every card there as a new one, and the static settings
+    of the old ones stay with cards that are gone, so {"windows": its cards}:
+    each card's address (kept by the move), and where it is known which card
+    it was on the old host: VMware names ethernetN "EthernetN" (key 4000 + N),
+    Proxmox puts net0 to net5 in slots 18 to 23. And when the new VM's disk
+    is on SATA, {"winboot": ["storahci"]}: a driver Windows never used there
+    does not start with it."""
+    if facts["flavor"] == dst_flavor or moveside.not_linux(facts) != "Windows":
+        return {}
+    cards = []
+    for n in facts.get("nics") or []:
+        c: dict = {"mac": moveside.mac_ok(n["mac"])}
+        k = str(n.get("key") or "")
+        if facts["flavor"] == "esxi":
+            if k.isdigit() and 4000 <= int(k) < 4010:
+                c["name"] = f"Ethernet{int(k) - 4000}"
+        else:
+            m = re.match(r"^net([0-5])$", k)
+            if m:
+                c["slot"] = 18 + int(m.group(1))
+        cards.append(c)
+    if dst_flavor == "esxi":
+        sata = moveside.esxi_from_pve(facts)["disk"] == "sata"
+    else:
+        buses = [{"ParaVirtualSCSIController": "scsi", "VirtualIDEController": "ide"}.get(d.get("ctrl", ""), "sata")
+                 for d in facts["disks"]]
+        # an IDE disk of an EFI VM is on q35's AHCI controller on Proxmox
+        sata = "sata" in buses or (facts.get("firmware") == "efi" and "ide" in buses)
+    out: dict = {"windows": cards} if cards else {}
+    if sata:
+        out["winboot"] = ["storahci"]
+    return out
+
 
 def pve_like_esxi(src: dict, *, name: str, storage: str, nets: list[dict]) -> tuple[dict, dict, list[str]]:
     """A Proxmox VM for a system that was installed on ESXi and will start
@@ -205,11 +261,14 @@ def pve_like_esxi(src: dict, *, name: str, storage: str, nets: list[dict]) -> tu
     up and takes the new devices as they are.)
     Returns (configuration, what to restore, the disks' keys in order)."""
     sockets = max(1, src["cpus"] // max(1, src["cores"]))
-    windows = "win" in (src.get("guest_id") or "").lower()
     spec: dict = {"name": name, "cores": max(1, src["cores"]), "sockets": sockets, "memory": src["memory_mb"],
-                  "ostype": "win10" if windows else "l26", "cpu": "host", "balloon": 0, "onboot": 0}
+                  "ostype": pve_ostype(src.get("guest_id")), "cpu": "host", "balloon": 0, "onboot": 0}
+    if moveside.uuid_ok(src.get("uuid")):
+        spec["smbios1"] = f"uuid={moveside.uuid_ok(src['uuid'])}"   # the system's own identity (F123)
     if src["firmware"] == "efi":
-        spec.update(bios="ovmf", machine="q35", efidisk0=f"{storage}:1,efitype=4m,pre-enrolled-keys=0")
+        # Secure Boot as it was: Proxmox's EFI store with the standard keys in it (F121)
+        sb = "1" if src.get("secure_boot") else "0"
+        spec.update(bios="ovmf", machine="q35", efidisk0=f"{storage}:1,efitype=4m,pre-enrolled-keys={sb}")
     keys, n = [], {"scsi": 0, "sata": 0, "ide": 0}
     for d in src["disks"]:
         bus = {"ParaVirtualSCSIController": "scsi", "VirtualIDEController": "ide"}.get(d.get("ctrl", ""), "sata")
@@ -223,8 +282,18 @@ def pve_like_esxi(src: dict, *, name: str, storage: str, nets: list[dict]) -> tu
         keys.append(key)
     if n["scsi"]:
         spec["scsihw"] = "pvscsi"
+    if spec["ostype"].startswith("l"):
+        # the QEMU guest agent's port, as a running move gives it (moveside.pve_spec):
+        # without it Proxmox cannot reach an agent the system has, and EnvMap cannot
+        # move it running later. Harmless without one: Proxmox 9 shuts a VM down
+        # through the agent only when it answers, and by ACPI otherwise (seen on
+        # the lab's node, QemuServer.pm). A powered-off Debian 12 moved from ESXi
+        # came up with qemu-guest-agent installed and no port for it (10 December
+        # 2026, M028c). Not for Windows, which has no driver for the port then.
+        spec["agent"] = "1"
     for i, (c, m) in enumerate(zip(src["nics"], nets)):
-        spec[f"net{i}"] = moveside._pve_nic(PVE_NIC_LIKE.get(c.get("model", ""), "virtio"), c["mac"], m, {})
+        spec[f"net{i}"] = moveside._pve_nic(PVE_NIC_LIKE.get(c.get("model", ""), "virtio"), c["mac"], m, {},
+                                            moveside.card_on(c, False))     # F137
     spec["boot"] = "order=" + ";".join(keys)
     return spec, {"boot": spec["boot"], "onboot": 0}, keys
 
@@ -350,12 +419,15 @@ def _esxi_helper_spec(name: str, datastore: str, *, iso: str, net: str, mac: str
         extra.append(("ethernet0.checkMACAddress", "FALSE"))
     opts = "".join(f"<extraConfig><key>{_x(k)}</key><value xsi:type=\"xsd:string\">{_x(v)}</value></extraConfig>"
                    for k, v in extra)
+    # VMware reads these in its own order (vim.vm.ConfigSpec), and refuses one out of
+    # it: annotation after numCPUs stopped every powered-off move from a licensed ESXi
+    # host (real ESXi 8.0.3, 1 December 2026). tests/test_coldmove.py holds the order.
     return (f"<name>{_x(E.check_name(name, 'VM name'))}</name><guestId>otherLinux64Guest</guestId>"
-            f"<files><vmPathName>{_x(E.ds_path(ds))}</vmPathName></files>"
-            f"<numCPUs>2</numCPUs><memoryMB>{HELPER_MB}</memoryMB>"
             "<annotation>EnvMap Move helper. It copies the disks of a powered-off VM and is removed when the "
             "move ends. Do not delete it: deleting it would delete the disks attached to it, and they belong "
             "to that VM.</annotation>"
+            f"<files><vmPathName>{_x(E.ds_path(ds))}</vmPathName></files>"
+            f"<numCPUs>2</numCPUs><memoryMB>{HELPER_MB}</memoryMB>"
             + "".join(ch) + opts
             + "<bootOptions><bootOrder xsi:type=\"VirtualMachineBootOptionsBootableCdromDevice\"/></bootOptions>"
             + "<firmware>bios</firmware>")
@@ -617,18 +689,33 @@ def pve_may_attach(side, volumes: list[str]) -> list[str]:
         except VirtError:
             return []
         privs = got.get(f"/storage/{sid}") or {}
-        if not privs.get("Datastore.Allocate"):
+        if "Datastore.Allocate" not in privs:          # the value is the propagate flag, 0 from a pool
             missing.append(sid)
     return missing
 
 
-def pve_started_since(side, since: float) -> bool | None:
-    """Whether the VM was started since `since`, from the node's own task
-    list. None when the node would not say."""
+def pve_starts(side) -> list[str] | None:
+    """The ids of the VM's start tasks on its node; None when the node would
+    not say. A start during the copy is one whose id was not on this list
+    before the copy: a task's start time is the node's own clock, never
+    EnvMap's. On 10 December 2026 a node 69 minutes ahead made a start of
+    twelve minutes before the move look like one during it, and a good copy
+    was thrown away; a node behind would have hidden a real one (F51)."""
     try:
         tasks = side.api("GET", f"/nodes/{side.node}/tasks",
-                         params={"vmid": side.vmid, "since": int(since), "typefilter": "qmstart", "source": "all"}) or []
+                         params={"vmid": side.vmid, "typefilter": "qmstart", "source": "all", "limit": 1000}) or []
     except VirtError:
         return None
-    return any(str(t.get("id")) == str(side.vmid) and t.get("type") == "qmstart" for t in tasks)
+    return [str(t.get("upid")) for t in tasks if str(t.get("id")) == str(side.vmid) and t.get("type") == "qmstart"]
+
+
+def pve_started_since(side, before: list[str] | None) -> bool | None:
+    """Whether the VM was started since `before` (pve_starts) was read. None
+    when either list could not be read."""
+    if before is None:
+        return None
+    now = pve_starts(side)
+    if now is None:
+        return None
+    return bool(set(now) - set(before))
 

@@ -179,6 +179,12 @@ def main_test() -> int:
                                 "answered after 2 step(s)"))
     c.__exit__(None, None, None)
 
+    # every field the store keeps write-only is watched: the saved guest password,
+    # a private key and an API key were not (6 December 2026 sweep)
+    missing = set(store.WRITE_ONLY) - set(assistant.SECRET_FIELDS)
+    check(f"the guard watches every write-only field the store keeps, missing {sorted(missing)}",
+          not missing)
+
     print("  summary rows and MCP answers refuse a stored credential; agent "
           "questions are audited")
     print("OK" if not bad else f"{bad} FAILED")

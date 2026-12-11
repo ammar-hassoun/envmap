@@ -12,11 +12,47 @@ import json
 import re
 import threading
 import time
+import uuid
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TOKEN = "PVEAPIToken=root@pam!envmap=pve-token-secret"
+
+# qemu-server's check_vm_modify_config_perm (PVE/API2/Qemu.pm, read 10 December
+# 2026): a key in none of its lists may be set only by root@pam itself, and an
+# API token, root's own included, is not root@pam. A serial port is the
+# token's only as a socket. This stand-in signs in only with a token, so it
+# refuses what a real node refuses it, in the node's words (M020a: every move
+# between two Proxmox clusters stopped on "only root can set 'vmgenid' config").
+_PERM_KEYS = {
+    "cores", "cpu", "runningcpu", "cpulimit", "cpuunits", "numa", "smp", "sockets", "vcpus",
+    "memory", "balloon", "shares", "allow-ksm",
+    "acpi", "hotplug", "kvm", "machine", "runningmachine", "scsihw", "smbios1", "tablet", "vga",
+    "watchdog", "audio0", "rng0",
+    "agent", "autostart", "bios", "description", "keyboard", "localtime", "migrate_downtime",
+    "migrate_speed", "name", "onboot", "ostype", "protection", "reboot", "startdate", "startup",
+    "tdf", "template", "freeze", "boot", "bootdisk", "vmstatestorage", "vmstate",
+    "cicustom", "cipassword", "citype", "ciuser", "ciupgrade", "sshkeys", "nameserver", "searchdomain",
+    "tags", "cdrom"}
+# the request's own parameters, not keys of the configuration
+_NOT_CONFIG = {"vmid", "pool", "storage", "start", "archive", "unique", "force", "live-restore", "digest",
+               "delete", "revert", "skiplock", "background_delay", "bwlimit"}
+_PERM_PAT = re.compile(r"^(?:(?:ide|sata|scsi|virtio|efidisk|tpmstate|unused|usb|hostpci|virtiofs|net|numa|ipconfig)\d+)$")
+
+
+def token_refuses(p: dict) -> str:
+    """Proxmox's words for the first key a token may not set, or ""."""
+    for k, v in p.items():
+        if k in _NOT_CONFIG or k in _PERM_KEYS or _PERM_PAT.match(k):
+            continue
+        if re.match(r"^serial\d+$", k):
+            if str(v) == "socket":
+                continue
+            return f"only root can set '{k}' config for real devices\n"
+        return f"only root can set '{k}' config\n"
+    return ""
 GiB = 1024 ** 3
+QEMU_UP = ("running", "paused", "suspended", "io-error", "prelaunch")   # states in which QEMU runs
 
 
 class FakePve:
@@ -25,12 +61,16 @@ class FakePve:
         self.calls: list[tuple] = []
         self._upid = itertools.count(1)
         self.tasks: dict = {}
+        self.api_node = ""             # the cluster node EnvMap's address points at, when it is not the one asked
+        self.skew = 0                    # seconds the nodes' clock is off EnvMap's: a task's time is theirs
         self.nodes = {"pve-01": {"cpu": 0.21, "maxcpu": 64, "mem": 210 * GiB, "maxmem": 512 * GiB},
                       "pve-02": {"cpu": 0.09, "maxcpu": 48, "mem": 96 * GiB, "maxmem": 384 * GiB}}
         self.guests = {
             100: {"node": "pve-01", "kind": "qemu", "status": "running",
                   "config": {"name": "app-01", "cores": 4, "sockets": 1, "memory": 8192, "ostype": "l26",
                              "smbios1": "uuid=6f1d9c2e-4b7a-4e3d-9a51-2c8e7f40b113",
+                             # every VM Proxmox makes carries one; only root@pam may set it
+                             "vmgenid": "3f4c8e1a-9b2d-4c6e-8a7f-1d2e3f4a5b6c",
                              "scsihw": "virtio-scsi-single", "agent": "1", "onboot": 1, "bios": "ovmf",
                              "scsi0": "local-lvm:vm-100-disk-0,iothread=1,size=64G",
                              "efidisk0": "local-lvm:vm-100-disk-1,efitype=4m,size=4M",
@@ -41,6 +81,9 @@ class FakePve:
                                  "snaptime": 1763380000, "vmstate": 0}]},
             101: {"node": "pve-01", "kind": "qemu", "status": "stopped",
                   "config": {"name": "test-vm-07", "cores": 2, "sockets": 1, "memory": 4096, "ostype": "l26",
+                             "vmgenid": "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+                             "spice_enhancements": "foldersharing=1", "serial0": "socket",
+                             "serial1": "/dev/ttyS1",
                              "scsi0": "local-lvm:vm-101-disk-0,size=32G",
                              "net0": "virtio=BC:24:11:0A:00:02,bridge=vmbr0", "ide2": "none,media=cdrom"},
                   "snapshots": []},
@@ -122,7 +165,7 @@ class FakePve:
 
     def upid(self, node: str, kind: str, vmid="", ok: bool = True) -> str:
         u = f"UPID:{node}:{next(self._upid):08X}:00000000:00000000:{kind}:{vmid}:root@pam!envmap:"
-        self.tasks[u] = {"node": node, "type": kind, "id": str(vmid), "ok": ok, "time": int(time.time())}
+        self.tasks[u] = {"node": node, "type": kind, "id": str(vmid), "ok": ok, "time": int(time.time()) + self.skew}
         return u
 
     def _g(self, vmid) -> dict:
@@ -146,14 +189,21 @@ class FakePve:
             rest = parts[2:]
             if rest in (["qemu"], ["lxc"]) and m == "GET":
                 return 200, [{"vmid": i, "name": g["config"].get("name") or g["config"].get("hostname"),
-                              "status": g["status"], "cpu": 0.07 if g["status"] == "running" else 0,
+                              "status": "running" if g["status"] in QEMU_UP else g["status"],
+                              "cpu": 0.07 if g["status"] == "running" else 0,
                               "cpus": g["config"]["cores"], "mem": g["config"]["memory"] * 1024 * 400,
                               "maxmem": g["config"]["memory"] * 1024 * 1024, "maxdisk": 64 * GiB,
                               "uptime": 86400 * 3 if g["status"] == "running" else 0}
                              for i, g in self.guests.items() if g["node"] == node and g["kind"] == rest[0]]
             if rest == ["qemu"] and m == "POST":
+                if token_refuses(p):
+                    return 500, {"data": None, "message": token_refuses(p)}
                 vmid = int(p["vmid"])
                 cfg = {k: (int(v) if str(v).isdigit() else v) for k, v in p.items() if k != "vmid"}
+                # as create_vm does: a VM made without them gets its own
+                cfg.setdefault("smbios1", f"uuid={uuid.uuid4()}")
+                if str(cfg.get("vmgenid", "1")) == "1":
+                    cfg["vmgenid"] = str(uuid.uuid4())
                 self.guests[vmid] = {"node": node, "kind": "qemu", "status": "stopped", "config": cfg, "snapshots": []}
                 return 200, self.upid(node, "qmcreate", vmid)
             if rest == ["status"] and m == "GET":
@@ -194,14 +244,24 @@ class FakePve:
                     {"volid": f"{rest[1]}:iso/{name}", "content": "iso", "size": len(raw), "format": "iso",
                      "ctime": int(time.time())})
                 self.calls.append(("UPLOAD", rest[1], name, len(raw)))
-                return 200, self.upid(node, "imgcopy", "")
+                # a cluster: the node EnvMap's address points at receives the
+                # file and runs the copy to the node named (a real cluster,
+                # 10 December 2026: UPID:<that node>:…:imgcopy)
+                return 200, self.upid(self.api_node or node, "imgcopy", "")
             if rest == ["tasks"]:
+                # the filters Proxmox applies, in its own clock
                 return 200, [{"upid": u, "type": t["type"], "id": t["id"], "user": "root@pam!envmap",
                               "starttime": t["time"], "endtime": t["time"] + 2,
                               "status": "OK" if t["ok"] else "command failed"}
-                             for u, t in list(self.tasks.items())[::-1] if t["node"] == node][:int(p.get("limit", 50))]
+                             for u, t in list(self.tasks.items())[::-1]
+                             if t["node"] == node and (not p.get("vmid") or t["id"] == str(p["vmid"]))
+                             and (not p.get("typefilter") or t["type"] == p["typefilter"])
+                             and t["time"] >= int(p.get("since") or 0)][:int(p.get("limit", 50))]
             if len(rest) == 3 and rest[0] == "tasks" and rest[2] == "status":
                 t = self.tasks[urllib.parse.unquote(rest[1])]
+                if t["node"] != node:      # a node knows only the tasks it runs
+                    return 400, {"data": None, "message": "Parameter verification failed.\n",
+                                 "errors": {"upid": "no such task"}}
                 return 200, {"status": "stopped", "exitstatus": "OK" if t["ok"] else "command failed",
                              "type": t["type"], "id": t["id"]}
             if len(rest) >= 2 and rest[0] in ("qemu", "lxc"):
@@ -217,12 +277,16 @@ class FakePve:
         g = self._g(vmid)
         cfg = g["config"]
         if rest == ["status", "current"]:
-            return 200, {"status": g["status"], "qmpstatus": g["status"],
+            # as a real node: "running" whenever QEMU is up, its own state in qmpstatus
+            return 200, {"status": "running" if g["status"] in QEMU_UP else g["status"], "qmpstatus": g["status"],
                          "cpu": 0.12 if g["status"] == "running" else 0,
                          "mem": cfg["memory"] * 1024 * 1024 * 0.4, "maxmem": cfg["memory"] * 1024 * 1024,
-                         "uptime": 86400 * 3 + 600 if g["status"] == "running" else 0}
+                         "uptime": (int(time.time() - g["started"]) if g.get("started") else 86400 * 3 + 600)
+                         if g["status"] == "running" else 0}
         if len(rest) == 2 and rest[0] == "status" and m == "POST":
             op = rest[1]
+            if op in ("reboot", "reset") or (op == "start" and g["status"] != "running"):
+                g["started"] = time.time()              # what the node's uptime counts from
             g["status"] = {"start": "running", "stop": "stopped", "shutdown": "stopped", "reboot": "running",
                            "reset": "running", "suspend": "paused", "resume": "running"}[op]
             return 200, self.upid(node, f"qm{op}", vmid)
@@ -230,6 +294,8 @@ class FakePve:
             # a real node (Proxmox 8 and later) gives a VM's memory as text; a container's is a number
             return 200, ({**cfg, "memory": self.memory_text(cfg["memory"])} if kind == "qemu" and "memory" in cfg else cfg)
         if rest == ["config"] and m in ("POST", "PUT"):
+            if token_refuses(p):
+                return 500, {"data": None, "message": token_refuses(p)}
             for k, v in p.items():
                 if k == "delete":
                     for d in v.split(","):

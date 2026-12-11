@@ -75,7 +75,10 @@ RUN curl -fsSL -o tofu.tar.gz \
 # that runs while the guest is frozen, is committed prebuilt (envmove/coreimg)
 # because it is the exact binary the lab tested; envmove/core/build.sh rebuilds
 # it from core.c, and tests/test_vmmove.py holds the two together by hash.
-FROM --platform=$BUILDPLATFORM golang:1.25.7-bookworm AS envmove
+# Go 1.26.11, not 1.25.7: the engine 0.7.87 shipped was built with a Go whose
+# standard library had 23 fixed HIGH advisories (crypto/x509, crypto/tls, net,
+# net/url...), found by the 6 December 2026 sweep's image scan.
+FROM --platform=$BUILDPLATFORM golang:1.26.11-bookworm AS envmove
 WORKDIR /src
 COPY envmove/ /src/
 # The copy of a powered-off machine's disks has tests of its own
@@ -112,7 +115,8 @@ RUN curl -fsSL -o alpine.iso "https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRA
  && k="modules/${ALPINE_KERNEL}/kernel"; order="net/core/failover drivers/net/net_failover drivers/virtio/virtio \
       drivers/virtio/virtio_ring drivers/virtio/virtio_pci_legacy_dev drivers/virtio/virtio_pci_modern_dev \
       drivers/virtio/virtio_pci drivers/net/virtio_net drivers/net/vmxnet3/vmxnet3 \
-      drivers/net/ethernet/intel/e1000/e1000 drivers/net/ethernet/intel/e1000e/e1000e"; \
+      drivers/net/ethernet/intel/e1000/e1000 drivers/net/ethernet/intel/e1000e/e1000e fs/ntfs3/ntfs3 \
+      arch/x86/kernel/msr"; \
     for m in $order; do unsquashfs -q -n -f -d mods boot/modloop-lts "$k/$m.ko" > /dev/null; \
       cp "mods/$k/$m.ko" /out/rx/mods/ && basename "$m.ko" >> /out/rx/mods/order; done \
  && echo "${ALPINE_ISO} ${ALPINE_ISO_SHA256}" > /out/rx/SOURCE \

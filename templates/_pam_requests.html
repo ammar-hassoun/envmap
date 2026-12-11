@@ -14,10 +14,12 @@
 
 {% if approval_mode == 'off' %}
 <div class="flash">Access requests are switched off on this installation: a
-  session opens without anybody's approval. An administrator turns them on in
+  session opens without anybody's approval (AI agents still ask, always). An administrator turns them on in
   <a href="/settings/pam">Settings → Privileged Access</a>, for production
   targets or for every target.</div>
 {% endif %}
+
+{% include "_pam_agent_requests.html" %}
 
 {% if may_approve %}
 <div class="card">

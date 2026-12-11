@@ -78,7 +78,7 @@ type coldDev interface {
 // coldState is what a helper tells EnvMap, as one line of JSON.
 type coldState struct {
 	Role    string   `json:"role"`
-	State   string   `json:"state"` // starting, waiting, copying, checking, done, failed
+	State   string   `json:"state"` // starting, waiting, copying, checking, settling, done, failed
 	Disk    int      `json:"disk"`  // the one being worked on, counted from 1
 	Disks   int      `json:"disks"`
 	Done    uint64   `json:"done"`    // bytes of the disks dealt with so far
@@ -87,6 +87,7 @@ type coldState struct {
 	Checked uint64   `json:"checked"` // bytes read back from the new disks
 	Breaks  int      `json:"breaks"`  // connections lost and made again
 	Why     string   `json:"why,omitempty"`
+	Note    string   `json:"note,omitempty"` // what the step after the copy did (settling), for the move's log
 	Digests []string `json:"digests,omitempty"`
 	Beat    uint64   `json:"beat"` // goes up with every report: a line that stays the same is an old one
 }
@@ -460,6 +461,11 @@ type taker struct {
 	st    *coldStatus
 	alloc func(int) []byte
 	say   func(string, ...any)
+	// settle runs once every disk is confirmed and before the taker says done
+	// (the disks are no longer the copy's then): what it returns is the
+	// state's note. A Windows moved to another hypervisor is left what it
+	// needs to find its network there (wincarry.go). It never fails the copy.
+	settle func() string
 
 	want []uint64 // the sizes the giver named
 	ok   []bool
@@ -489,6 +495,11 @@ func (t *taker) serve(ln net.Listener) error {
 		done, err := t.session(c)
 		c.Close()
 		if done {
+			if t.settle != nil {
+				t.st.set(func(s *coldState) { s.State = "settling" })
+				note := t.settle()
+				t.st.set(func(s *coldState) { s.Note = note })
+			}
 			t.st.set(func(s *coldState) { s.State = "done"; s.Done = s.Total })
 			return nil
 		}

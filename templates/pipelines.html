@@ -267,7 +267,12 @@
     <p class="sub">{{ total }} pipeline{{ 's' if total != 1 }} ·
       {{ groups[0].scope }} · read-only</p>
   </div>
-  <a class="btn btn-ghost" href="{{ qbase }}{{ '&view=' ~ view|urlencode if view }}{{ '&only=' ~ only if only }}&refresh=1">↻ Refresh</a>
+  <div style="display:flex;gap:9px;">
+    {# its pipelines as the pipeline hall, the way a cluster's pods are its 3D view (app/pipescene.py) #}
+    <a class="btn" href="/pipelines/3d?conn={{ conn|urlencode }}"
+       title="Every pipeline of this connection as a character you can walk up to, with its stages after it">⬢ 3D view</a>
+    <a class="btn btn-ghost" href="{{ qbase }}{{ '&view=' ~ view|urlencode if view }}{{ '&only=' ~ only if only }}&refresh=1">↻ Refresh</a>
+  </div>
 </div>
 
 {% if msg %}<div class="flash">✓ {{ msg }}</div>{% endif %}

@@ -67,6 +67,8 @@ TABS = [
     ("shell", "kubectl shell", "square-terminal"),
     ("access", "Access", "key-round"),
     ("scan", "Scan", "shield-check"),
+    # end-of-life and upgrade blockers: app/eolradar.py
+    ("upgrades", "Upgrades", "hourglass"),
 ]
 
 # One line icon per workload kind, for the sub-tab strip. Unknown kinds are
@@ -119,6 +121,8 @@ NEEDS = {
     "access": (),
     # the audit does its own reads, and caches them under PART_TTL
     "scan": (),
+    # the radar reads the nodes and pods parts itself, and caches its own
+    "upgrades": (),
 }
 
 _cache: dict[str, tuple[float, object]] = {}
@@ -533,6 +537,13 @@ def _part_pods(cluster: dict) -> dict:
             "age": _age(meta.get("creationTimestamp", "")),
             "images": sorted({(c.get("image") or "").split("/")[-1]
                               for c in spec.get("containers", [])}),
+            # The whole reference, registry and owner included, init
+            # containers too: app/eolradar.py tells docker.io/bitnami/redis
+            # from another registry's redis, which the short name cannot.
+            "refs": sorted({c.get("image") for c in
+                            (spec.get("containers") or [])
+                            + (spec.get("initContainers") or [])
+                            if c.get("image")}),
             "owner": next((o.get("kind", "") for o in
                            meta.get("ownerReferences", []) or []), ""),
             # Which workload this pod belongs to, by name. A pod's owner is a
@@ -1076,6 +1087,7 @@ def _part_tls(cluster: dict) -> dict:
             "overdue": overdue,
             "lifetime_days": life, "age_days": age,
             "domains": got["domains"], "issuer": got["issuer"],
+            "issuer_org": got.get("issuer_org", ""),
             "partial": got["partial"],
             "not_after": when.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "days": days,

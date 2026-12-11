@@ -140,8 +140,13 @@ def main_test() -> int:
     P = doctor_brief.PREFIX
     check(f"the new tools are offered to the person over MCP ({[t for t in offered if t in ('dns', 'dns_change', 'security_findings', 'cert_renew')]})",
           {"dns", "dns_change", "security_findings", "cert_renew"} <= set(offered))
-    check("the doctor reads DNS and findings without asking, and may change DNS and renew once the person agrees",
-          {P + "dns", P + "security_findings", P + "dns_change", P + "cert_renew"} <= set(allowed))
+    check("the doctor reads DNS and findings without asking",
+          {P + "dns", P + "security_findings"} <= set(allowed))
+    # SEC-39: a change is never allowed outright, so the question in the view is the
+    # only yes -- the brief's "once they agree" was the whole gate, beside log text
+    check("and may change DNS and renew only through the question in the view, never allowed outright",
+          not ({P + "dns_change", P + "cert_renew"} & set(allowed))
+          and not ({P + "dns_change", P + "cert_renew"} & set(never)))
     _, look = doctor_brief.tool_lists(False, offered)
     check("a look-only doctor may not even ask for them", {P + "dns_change", P + "cert_renew"} <= set(look))
     brief = doctor_brief.CHANGE_RULE

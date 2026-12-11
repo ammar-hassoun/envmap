@@ -1,0 +1,76 @@
+{#- What AI agents are asking for (app/pam_agents.py): shown to the person
+    who answers -- the agent's owner, or, where the target needs a second
+    person's yes, the approvers who are not its owner. A window is a length
+    the answerer chooses; a single command is exactly the text shown.
+    Production asks for the target's name to be typed, as connecting does. -#}
+<style>
+  /* a command is one long unbroken word as often as not: it wraps anywhere,
+     and keeps its own line breaks (made visible as ⏎ by pam_agents._dress) */
+  .ag-cmd { display:inline-block; max-width:100%; white-space:pre-wrap;
+    word-break:break-all; font-size:12px; }
+</style>
+{% if agent_pending %}
+<div class="card" id="agent-requests">
+  <div class="card-h">AI agents waiting for you
+    <span class="hint">a yes opens a window for that agent on that target, or
+      lets one exact command run once</span></div>
+  <div class="card-b" style="padding:0 0 6px;overflow-x:auto;">
+    <table class="jenkins">
+      <thead><tr><th>Agent</th><th>Target</th><th>Asks for</th><th>Reason it gave</th>
+        <th>Asked</th><th class="actcol no-sort">Decision</th></tr></thead>
+      <tbody>
+      {% for r in agent_pending %}
+      <tr id="rq-{{ r.id }}">
+        <td><b>{{ r.agent_name }}</b><div class="sec-note" style="margin:2px 0 0;">owner {{ r.owner_email }}</div></td>
+        <td><a href="/pam/targets/{{ r.target_id }}">{{ r.target_name }}</a>
+          {% if r.is_prod %}<div class="sec-note" style="margin:2px 0 0;color:var(--danger-ink);">production</div>{% endif %}</td>
+        <td style="min-width:180px;max-width:340px;">{% if r.command %}this command:<br><code class="ag-cmd">{{ r.command_shown }}</code>
+          {% else %}a window to run commands{% endif %}</td>
+        <td style="max-width:240px;overflow-wrap:anywhere;">{{ r.reason or '—' }}</td>
+        <td data-sort="{{ r.created }}">{{ r.created|replace('T', ' ')|replace('Z', '') }}</td>
+        <td class="actcol">
+          <form method="post" action="/pam/requests/{{ r.id }}/decide" class="actrow"
+                style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
+            {% if not r.command %}
+            <select name="minutes" aria-label="how long">
+              {% for m, w in agent_windows %}<option value="{{ m }}" {% if m == r.minutes %}selected{% endif %}>{{ w }}</option>{% endfor %}
+            </select>{% endif %}
+            {% if r.is_prod %}<input type="text" name="confirm" placeholder="type {{ r.target_name }}"
+                   aria-label="type the target's name to approve" style="width:150px;" autocomplete="off">{% endif %}
+            <input type="text" name="note" maxlength="300" placeholder="note (optional)" style="width:130px;">
+            <button class="abtn go" type="submit" name="action" value="approve">approve</button>
+            <button class="abtn danger" type="submit" name="action" value="deny">deny</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
+{% if agent_recent %}
+<div class="card">
+  <div class="card-h">AI agents: decided recently
+    <span class="hint">your agents' requests, and the ones you answered</span></div>
+  <div class="card-b" style="padding:0 0 6px;overflow-x:auto;">
+    <table class="jenkins">
+      <thead><tr><th>Agent</th><th>Target</th><th>For</th><th>State</th>
+        <th>Decided by</th><th>When</th><th>Note</th></tr></thead>
+      <tbody>
+      {% for r in agent_recent %}
+      <tr>
+        <td>{{ r.agent_name }}</td>
+        <td><a href="/pam/targets/{{ r.target_id }}">{{ r.target_name }}</a></td>
+        <td style="min-width:160px;max-width:320px;">{% if r.command %}<code class="ag-cmd">{{ r.command_shown }}</code>{% else %}{{ r.minutes }} min window{% endif %}</td>
+        <td>{{ state_pill(r) }}</td>
+        <td>{{ r.decided_by or '—' }}</td>
+        <td data-sort="{{ r.decided }}">{{ (r.decided or '')|replace('T', ' ')|replace('Z', '') }}</td>
+        <td style="max-width:220px;">{{ r.note or '' }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}

@@ -91,6 +91,19 @@ class CA:
         # Let's Encrypt's habit: the same account asking for the same names
         # while an order is still open gets THAT order back, not a new one.
         self.reuse_orders = False
+        # ACME Renewal Info (RFC 9773). Off by default so every older check
+        # here runs against a CA without it, which is most of them. `ari` on
+        # adds `renewalInfo` to the directory; `ari_window` is (start, end) as
+        # seconds from NOW, so a test can say "the CA wants it renewed
+        # already" with a window in the past; None answers with the RFC's
+        # usual window, the middle third of the last third.
+        self.ari = False
+        self.ari_window: tuple | None = None
+        self.ari_windows: dict[str, tuple] = {}    # one certificate's own
+        self.ari_retry_after = 21600
+        self.issued: dict[str, dict] = {}          # certID -> {serial, ...}
+        self.replaced: dict[str, str] = {}         # certID -> order that did
+        self.lifetime = 90 * 86400
         self.order_lock = threading.Lock()
         self.ca_key = ec.generate_private_key(ec.SECP256R1())
         self.ca_cert = self._self_signed()
@@ -106,6 +119,8 @@ class CA:
                 .not_valid_before(_dt(now - 86400))
                 .not_valid_after(_dt(now + 3650 * 86400))
                 .add_extension(x509.BasicConstraints(True, None), critical=True)
+                .add_extension(x509.SubjectKeyIdentifier.from_public_key(
+                    self.ca_key.public_key()), critical=False)
                 .sign(self.ca_key, hashes.SHA256()))
 
     def issue(self, csr_der: bytes) -> str:
@@ -113,15 +128,28 @@ class CA:
         names = csr.extensions.get_extension_for_oid(
             ExtensionOID.SUBJECT_ALTERNATIVE_NAME).value
         now = time.time()
+        # Every serial is 152 bits with its top bit set, which is the case
+        # where the ARI id needs a leading zero byte (the DER integer would
+        # otherwise read as negative); a random serial gives it only by
+        # chance, so a client that dropped the zero would pass half the time.
+        serial = (x509.random_serial_number() >> 8) | (1 << 151)
         leaf = (x509.CertificateBuilder()
                 .subject_name(csr.subject or x509.Name([]))
                 .issuer_name(self.ca_cert.subject)
                 .public_key(csr.public_key())
-                .serial_number(x509.random_serial_number())
+                .serial_number(serial)
                 .not_valid_before(_dt(now - 60))
-                .not_valid_after(_dt(now + 90 * 86400))
+                .not_valid_after(_dt(now - 60 + self.lifetime))
                 .add_extension(names, critical=False)
+                .add_extension(
+                    x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                        self.ca_key.public_key()), critical=False)
                 .sign(self.ca_key, hashes.SHA256()))
+        aki = leaf.extensions.get_extension_for_class(
+            x509.AuthorityKeyIdentifier).value.key_identifier
+        raw = serial.to_bytes((serial.bit_length() + 8) // 8, "big")
+        self.issued[f"{_b64(aki)}.{_b64(raw)}"] = {
+            "not_before": now - 60, "not_after": now - 60 + self.lifetime}
         pem = leaf.public_bytes(serialization.Encoding.PEM)
         return (pem + self.ca_cert.public_bytes(serialization.Encoding.PEM)
                 ).decode()
@@ -201,12 +229,38 @@ class Handler(http.server.BaseHTTPRequestHandler):
         ca = self.ca
         ca.calls.append(f"GET {self.path}")
         if self.path == "/directory":
+            doc = {"newNonce": ca.base + "/nonce",
+                   "newAccount": ca.base + "/account",
+                   "newOrder": ca.base + "/order",
+                   "meta": {"termsOfService": ca.base + "/terms.pdf"}}
+            if ca.ari:
+                doc["renewalInfo"] = ca.base + "/renewal-info"
+            return self._send(200, json.dumps(doc).encode())
+        m = re.match(r"^/renewal-info/([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$",
+                     self.path)
+        if m and ca.ari:
+            # RFC 9773 §4.2: an unauthenticated GET, a suggested window, and
+            # a Retry-After saying when to ask again. An id the CA never
+            # issued is a 404, which is what a client that drops the serial's
+            # leading zero gets back.
+            got = ca.issued.get(m.group(1))
+            if not got:
+                return self._send(404, json.dumps({
+                    "type": "urn:ietf:params:acme:error:malformed",
+                    "detail": "no such certificate"}).encode())
+            now = time.time()
+            win = ca.ari_windows.get(m.group(1)) or ca.ari_window
+            if win:
+                start, end = now + win[0], now + win[1]
+            else:
+                life = got["not_after"] - got["not_before"]
+                start = got["not_after"] - life / 3
+                end = got["not_after"] - life / 6
+            iso = lambda t: _dt(t).strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
             return self._send(200, json.dumps({
-                "newNonce": ca.base + "/nonce",
-                "newAccount": ca.base + "/account",
-                "newOrder": ca.base + "/order",
-                "meta": {"termsOfService": ca.base + "/terms.pdf"},
-            }).encode())
+                "suggestedWindow": {"start": iso(start), "end": iso(end)},
+                "explanationURL": ca.base + "/why"}).encode(),
+                extra={"Retry-After": str(ca.ari_retry_after)})
         return self._send(404, b"{}")
 
     def do_POST(self):                                         # noqa: N802
@@ -253,6 +307,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self._rest(ca, payload, kid)
 
     def _new_order(self, ca, payload, kid):
+        rep = payload.get("replaces")
+        if rep is not None:
+            # RFC 9773 §5: a CA without renewal info would refuse the field;
+            # one with it refuses an id it did not issue, or one already
+            # replaced by another order.
+            if not ca.ari or rep not in ca.issued:
+                return self._send(400, json.dumps({
+                    "type": "urn:ietf:params:acme:error:malformed",
+                    "detail": "replaces names no certificate here"}).encode())
+            if rep in ca.replaced:
+                return self._send(409, json.dumps({
+                    "type": "urn:ietf:params:acme:error:alreadyReplaced",
+                    "detail": "that certificate was already replaced"
+                }).encode())
+            ca.replaced[rep] = str(len(ca.orders) + 1)
         if ca.reuse_orders:
             want = sorted(i["value"] for i in payload["identifiers"])
             for k, o in ca.orders.items():
