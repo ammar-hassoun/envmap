@@ -973,6 +973,11 @@ def save_target(tid: str, fields: dict, who: str) -> str:
         if not (fields.get("username") or "").strip():
             raise Refused("a certificate is issued for a login name — set the "
                           "username this target signs in as")
+        # ssh-keygen reads -n as a comma-separated LIST, so "deploy,root"
+        # was a certificate for root as well.
+        if any(ch in fields["username"].strip() for ch in ", \t"):
+            raise Refused("a certificate is for one login name: the username "
+                          "cannot contain a comma or a space")
     extra = _clean_extra(protocol, fields)
 
     now, existing = _now(), _target_raw(tid) if tid else None

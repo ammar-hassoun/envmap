@@ -41,3 +41,6 @@ security/baseline/
 # Internal planning: estate details and personal decision items, not a
 # public roadmap. Kept locally.
 BACKLOG.md
+
+# a filled-in Compose environment holds the secret key
+deploy/compose/.env

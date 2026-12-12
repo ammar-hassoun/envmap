@@ -149,7 +149,8 @@ def _get(url: str, headers: dict | None = None, data: bytes | None = None,
 # ── AWS: Signature V4, stdlib only ─────────────────────────────
 def aws_signed(c: dict, service: str, region: str, method: str = "POST",
                path: str = "/", query: str = "", body: str = "",
-               headers: dict | None = None, host: str = "") -> tuple[int, str]:
+               headers: dict | None = None, host: str = "",
+               endpoint: str = "") -> tuple[int, str]:
     """One signed request to any AWS API, whatever shape it takes.
 
     AWS speaks four dialects and the portal needs all of them: the query
@@ -161,6 +162,15 @@ def aws_signed(c: dict, service: str, region: str, method: str = "POST",
     """
     region = (region or c.get("region") or "us-east-1").strip()
     host = host or f"{service}.{region}.amazonaws.com"
+    # An ENDPOINT is a whole base URL somebody configured: a VPC endpoint, a
+    # FIPS endpoint, an AWS-compatible service. Its host (with any port) is
+    # what is signed, because it is what the far end reads from Host.
+    base = f"https://{host}"
+    if endpoint:
+        bits = urllib.parse.urlsplit(endpoint.strip())
+        if not bits.netloc:
+            raise CloudError("the endpoint is not a URL")
+        host, base = bits.netloc, f"{bits.scheme or 'https'}://{bits.netloc}"
     now = datetime.datetime.now(datetime.timezone.utc)
     amz_date = now.strftime("%Y%m%dT%H%M%SZ")
     stamp = now.strftime("%Y%m%d")
@@ -196,7 +206,7 @@ def aws_signed(c: dict, service: str, region: str, method: str = "POST",
         out["X-Amz-Security-Token"] = c["session_token"]
     out["Authorization"] = (f"AWS4-HMAC-SHA256 Credential={c['key_id']}/{scope}, "
                             f"SignedHeaders={signed_names}, Signature={sig}")
-    url = f"https://{host}{path}" + (f"?{query}" if query else "")
+    url = f"{base}{path}" + (f"?{query}" if query else "")
     return _get(url, headers=out, data=body.encode() if body else None)
 
 

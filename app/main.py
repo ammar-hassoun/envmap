@@ -9141,6 +9141,11 @@ async def mcp_token_revoke_any(request: Request):
 
 @app.get("/settings/pam", response_class=HTMLResponse)
 def settings_pam(request: Request, msg: str = ""):
+    return _settings_pam_render(request, msg)
+
+
+def _settings_pam_render(request: Request, msg: str = "", ca_form: dict | None = None,
+                         ca_err: str = "", status: int = 200):
     # Asked ONCE. `guacd_reachable` opens a socket and `gateway_state` calls
     # the API server, and a page that renders one card should not do either
     # twice. The Deployment is consulted even when the socket ANSWERS: a
@@ -9161,9 +9166,11 @@ def settings_pam(request: Request, msg: str = ""):
             web_clusters=webseat.cluster_options(),
             clipboard_rules=pam.CLIPBOARD,
             ca=sshca.config(), ca_minutes=sshca.VALID_MINUTES,
+            ca_form=ca_form, ca_err=ca_err,
             cli_signins=cli.tokens(),
             cli_owner={u["id"]: u.get("email", "") for u in auth.users().values()},
-            rec_mb=round(pam.store_bytes() / (1024 * 1024), 1)))
+            rec_mb=round(pam.store_bytes() / (1024 * 1024), 1)),
+        status_code=status)
 
 
 @app.post("/settings/pam/ssh-ca")
@@ -9173,6 +9180,24 @@ async def settings_pam_ssh_ca(request: Request):
     f = await request.form()
     me = getattr(request.state, "user", None) or {}
     action = str(f.get("action") or "")
+    if action == "external":
+        # A refusal here is fixed in the form (a typo in an address, a role
+        # name, a token), so the form comes back with what was typed in it;
+        # the secrets come back empty, as everywhere.
+        typed = {k: str(f.get(k) or "") for k in ("where",) + sshca.SHOWN}
+        try:
+            ca = await run_in_threadpool(sshca.external, me.get("email", ""), dict(f))
+        except sshca.CaError as e:
+            auth.audit(me, "pam_ssh_ca_external_refused", "ssh certificate authority",
+                       f"{typed['where']}: {str(e)[:200]}", _client_ip(request))
+            return _settings_pam_render(request, ca_form=typed, ca_err=str(e),
+                                        status=200)
+        auth.audit(me, "pam_ssh_ca_external", "ssh certificate authority",
+                   f"{ca['where']} {ca['fingerprint']}", _client_ip(request))
+        return RedirectResponse("/settings/pam?msg=" + urllib.parse.quote(
+            "The authority's key is now kept in "
+            + ("HashiCorp Vault" if ca["where"] == "vault" else "AWS KMS")
+            + ". A test certificate was signed and checked.") + "#ssh-ca", 303)
     try:
         if action == "replace":
             ca = await run_in_threadpool(sshca.replace, me.get("email", ""))

@@ -611,8 +611,23 @@
   <div class="card-h">SSH certificate authority
     <span class="hint">for targets whose credential is “EnvMap certificate” — nothing stored</span></div>
   <div class="card-b">
+    {% if ca_err %}<div class="flash err">⚠ {{ ca_err }}</div>{% endif %}
     {% if ca.public %}
-    <div class="sec-note" style="margin:0 0 8px;">Each session on such a target
+    <div class="sec-note" style="margin:0 0 8px;">
+      {% if ca.where == "vault" %}The authority's key is kept in
+        <b>HashiCorp Vault</b> at <code>{{ ca.vault_addr }}</code> (engine
+        <code>{{ ca.vault_mount }}</code>, role <code>{{ ca.vault_role }}</code>{% if ca.vault_namespace %},
+        namespace <code>{{ ca.vault_namespace }}</code>{% endif %}). EnvMap never
+        holds it: Vault signs each session's certificate, and EnvMap checks
+        what comes back before using it.
+      {% elif ca.where == "awskms" %}The authority's key is kept in
+        <b>AWS KMS</b> (<code>{{ ca.kms_key }}</code>, {{ ca.kms_region }}{% if ca.kms_endpoint %},
+        through <code>{{ ca.kms_endpoint }}</code>{% endif %}). EnvMap never holds
+        it: KMS signs each session's certificate, and EnvMap checks it before
+        using it.
+      {% else %}The authority's key is kept in EnvMap, sealed in its database.
+      {% endif %}
+      Each session on such a target
       gets a new key with a certificate valid for {{ ca_minutes }} minutes, for
       the target's username only, naming the EnvMap user (sshd logs it). A host
       trusts this authority by having its public key in
@@ -629,24 +644,93 @@ echo 'AuthorizedPrincipalsFile /etc/ssh/envmap_principals/%u' &gt;&gt; /etc/ssh/
 mkdir -p /etc/ssh/envmap_principals
 echo deploy &gt; /etc/ssh/envmap_principals/deploy
 systemctl reload sshd    # or: systemctl reload ssh</pre>
-    <div class="sec-note">Fingerprint <code>{{ ca.fingerprint }}</code>, made
+    <div class="sec-note">Fingerprint <code>{{ ca.fingerprint }}</code>, set up
       {{ ca.created }}{% if ca.created_by %} by {{ ca.created_by }}{% endif %}.</div>
     <form method="post" action="/settings/pam/ssh-ca" style="margin-top:10px;">
       <input type="hidden" name="action" value="replace">
       <button class="btn btn-ghost" type="submit"
-              data-confirm="Replace the certificate authority? Every host that trusts the current one will refuse EnvMap certificates until it is given the new public key.">
-        Replace the authority…</button>
+              data-confirm="{% if ca.where == 'envmap' %}Replace the certificate authority? Every host that trusts the current one will refuse EnvMap certificates until it is given the new public key.{% else %}Make a new authority whose key is kept in EnvMap, and stop using the one in {{ 'Vault' if ca.where == 'vault' else 'KMS' }}? Every host will refuse EnvMap certificates until it is given the new public key.{% endif %}">
+        {% if ca.where == "envmap" %}Replace the authority…{% else %}Use a key kept in EnvMap instead…{% endif %}</button>
     </form>
     {% else %}
     <div class="sec-note" style="margin:0 0 10px;">None yet. Create one to offer
       <b>EnvMap certificate</b> as a target's credential: EnvMap then signs a
       short-lived certificate for every session instead of storing a password
-      or key. Its private key is stored sealed and never shown.</div>
+      or key. Its private key is stored sealed and never shown. Or keep the
+      key in HashiCorp Vault or AWS KMS, below.</div>
     <form method="post" action="/settings/pam/ssh-ca">
       <input type="hidden" name="action" value="create">
       <button type="submit">Create the certificate authority</button>
     </form>
     {% endif %}
+
+    {#- WHERE THE KEY IS KEPT (sshca.external). Signing in Vault or KMS means
+        a stolen database or sealing key gives nobody the authority. Nothing
+        is stored until the service has signed a test certificate. Secrets
+        come back empty after a refusal, and a blank one keeps the stored one
+        only while it goes to the same place. -#}
+    {% set cf = ca_form or ca %}
+    <details class="ca-ext" style="margin-top:14px;" {% if ca_form %}open{% endif %}>
+      <summary><b>{% if ca.where in ("vault", "awskms") %}Change where the key is kept{% else %}Keep the authority's key outside EnvMap{% endif %}</b>
+        <span class="hint">HashiCorp Vault or AWS KMS: the key never leaves it, EnvMap only asks for signatures</span></summary>
+      <form method="post" action="/settings/pam/ssh-ca" style="margin-top:10px;" autocomplete="off">
+        <input type="hidden" name="action" value="external">
+        <div class="field-row"><label>kept in</label>
+          <div><select name="where" class="ca-where">
+            <option value="vault" {% if cf.where == "vault" %}selected{% endif %}>HashiCorp Vault or OpenBao (SSH secrets engine)</option>
+            <option value="awskms" {% if cf.where == "awskms" %}selected{% endif %}>AWS KMS (asymmetric signing key)</option>
+          </select>
+          <div class="sec-note">Changing it gives the authority a new public key
+            unless the service holds the same one: every host then needs the
+            new line above. A key kept in EnvMap is deleted from its database
+            once this is saved.</div></div></div>
+        <div class="ca-vault">
+          <div class="field-row"><label>Vault address</label>
+            <div><input name="vault_addr" value="{{ cf.vault_addr }}" placeholder="https://vault.example.com:8200"></div></div>
+          <div class="field-row"><label>engine path</label>
+            <div><input name="vault_mount" value="{{ cf.vault_mount or 'ssh' }}" placeholder="ssh"></div></div>
+          <div class="field-row"><label>role</label>
+            <div><input name="vault_role" value="{{ cf.vault_role }}" placeholder="envmap">
+              <div class="sec-note">The role needs <code>allow_user_certificates</code>,
+                <code>allow_user_key_ids</code>, <code>allowed_users="*"</code> and the five
+                <code>permit-*</code> extensions; the manual has the command.</div></div></div>
+          <div class="field-row"><label>token</label>
+            <div><input type="password" name="vault_token" data-nosave
+                        placeholder="{% if ca.where == 'vault' %}stored — leave blank to keep{% else %}a token whose policy allows only update on &lt;engine&gt;/sign/&lt;role&gt;{% endif %}"></div></div>
+          <div class="field-row"><label>namespace</label>
+            <div><input name="vault_namespace" value="{{ cf.vault_namespace }}" placeholder="optional, Vault Enterprise or HCP"></div></div>
+          <div class="field-row"><label>CA certificate</label>
+            <div><textarea name="vault_ca" rows="3" data-nosave placeholder="optional: the PEM that signed Vault's TLS certificate, if it is not publicly trusted">{{ cf.vault_ca }}</textarea></div></div>
+        </div>
+        <div class="ca-kms">
+          <div class="field-row"><label>key</label>
+            <div><input name="kms_key" value="{{ cf.kms_key }}" placeholder="arn:aws:kms:eu-west-1:111122223333:key/… or alias/envmap-ssh-ca">
+              <div class="sec-note">An asymmetric key with usage <code>SIGN_VERIFY</code>:
+                <code>ECC_NIST_P256</code> (best), P-384, P-521 or RSA 2048 and up.</div></div></div>
+          <div class="field-row"><label>region</label>
+            <div><input name="kms_region" value="{{ cf.kms_region }}" placeholder="eu-west-1"></div></div>
+          <div class="field-row"><label>access key ID</label>
+            <div><input name="kms_access_key" value="{{ cf.kms_access_key }}" placeholder="an IAM user allowed only kms:Sign and kms:GetPublicKey on this key"></div></div>
+          <div class="field-row"><label>secret access key</label>
+            <div><input type="password" name="kms_secret" data-nosave
+                        placeholder="{% if ca.where == 'awskms' %}stored — leave blank to keep{% else %}the access key's secret{% endif %}"></div></div>
+          <div class="field-row"><label>session token</label>
+            <div><input type="password" name="kms_session_token" data-nosave placeholder="optional, for temporary credentials"></div></div>
+          <div class="field-row"><label>endpoint</label>
+            <div><input name="kms_endpoint" value="{{ cf.kms_endpoint }}" placeholder="optional: a VPC or FIPS endpoint, https://…"></div></div>
+        </div>
+        <div style="margin-top:10px;">
+          <button type="submit"
+                  {% if ca.public %}data-confirm="Use this service for the authority? If it holds another key than the current one, every host refuses EnvMap certificates until it is given the new public key."{% endif %}>
+            Test it and use it</button>
+          <span class="hint" style="margin-left:10px;">EnvMap asks for the public key, has a test certificate signed and checks it. Nothing is saved if that fails.</span>
+        </div>
+      </form>
+    </details>
+    <style>
+      .ca-ext form:has(.ca-where option[value="vault"]:checked) .ca-kms,
+      .ca-ext form:has(.ca-where option[value="awskms"]:checked) .ca-vault { display:none; }
+    </style>
   </div>
 </div>
 {% endblock %}

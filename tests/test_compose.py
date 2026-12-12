@@ -21,12 +21,14 @@ WHY THIS EXISTS
 from __future__ import annotations
 
 import pathlib
+import re
 import sys
 
 import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 COMPOSE = ROOT / "deploy" / "compose" / "compose.yaml"
+ENV_EXAMPLE = ROOT / "deploy" / "compose" / ".env.example"
 VALUES = ROOT / "deploy" / "helm" / "config-portal" / "values.yaml"
 
 bad = 0
@@ -47,10 +49,57 @@ def default_of(text: str) -> str:
     return text
 
 
+def compose_defaults(text: str) -> dict[str, str]:
+    """Return the defaults from every `${NAME:-value}` reference."""
+    defaults: dict[str, str] = {}
+    for reference in re.findall(r"\$\{([^}]*)}", text):
+        match = re.fullmatch(r"([A-Z][A-Z0-9_]*):-([^}]*)", reference)
+        check(f"${{{reference}}}: the Compose variable has an explicit default",
+              match is not None)
+        if match:
+            name, default = match.groups()
+            check(f"{name}: every Compose reference has the same default",
+                  name not in defaults or defaults[name] == default)
+            defaults[name] = default
+    return defaults
+
+
+def example_defaults(text: str) -> tuple[dict[str, str], dict[str, int]]:
+    """Return assignments and the number of comment lines above each one."""
+    defaults: dict[str, str] = {}
+    comments: dict[str, int] = {}
+    pending_comments = 0
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("#"):
+            pending_comments += 1
+        elif "=" in line:
+            name, value = line.split("=", 1)
+            defaults[name] = value
+            comments[name] = pending_comments
+            pending_comments = 0
+        elif not line:
+            pending_comments = 0
+    return defaults, comments
+
+
 def main() -> int:
-    doc = yaml.safe_load(COMPOSE.read_text())
+    compose_text = COMPOSE.read_text()
+    doc = yaml.safe_load(compose_text)
     vals = yaml.safe_load(VALUES.read_text())
     portal, guacd = doc["services"]["envmap"], doc["services"]["guacd"]
+
+    # ── every Compose option is discoverable in .env.example ───────────────
+    check("the Compose environment example exists", ENV_EXAMPLE.exists())
+    example, comments = example_defaults(ENV_EXAMPLE.read_text() if ENV_EXAMPLE.exists() else "")
+    expected = compose_defaults(compose_text)
+    check("the environment example lists exactly the variables Compose reads",
+          example.keys() == expected.keys())
+    for name, default in expected.items():
+        check(f"{name}: the documented default is the Compose default",
+              example.get(name) == default)
+        check(f"{name}: the option has a one-line comment",
+              comments.get(name) == 1)
 
     # ── the same images as the chart ────────────────────────────────────────
     repo, _, tag = portal["image"].partition(":")
