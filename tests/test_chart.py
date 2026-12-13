@@ -223,6 +223,34 @@ def main() -> int:
     env = {e["name"]: e["value"] for e in container_of(render()).get("env", [])}
     check("and 0 without it", env.get("PORTAL_COOKIE_SECURE") == "0")
 
+    print("the portal NetworkPolicy is opt-in and selects only the portal")
+    plain = render()
+    plain_portal = next(o for o in plain if o["kind"] == "Deployment")
+    check("no portal NetworkPolicy by default",
+          not [o for o in plain if o["kind"] == "NetworkPolicy"
+               and o["metadata"]["name"] == plain_portal["metadata"]["name"]])
+    locked = render("networkPolicy.enabled=true", "ollama.enabled=true")
+    portal = next(o for o in locked if o["kind"] == "Deployment"
+                  and not o["metadata"]["name"].endswith("-ollama"))
+    runtime = next(o for o in locked if o["kind"] == "Deployment"
+                   and o["metadata"]["name"].endswith("-ollama"))
+    pol = next(o for o in locked if o["kind"] == "NetworkPolicy"
+               and o["metadata"]["name"] == portal["metadata"]["name"])
+    sel = pol["spec"]["podSelector"]["matchLabels"]
+    def picks(labels: dict, selector: dict) -> bool:
+        return bool(selector) and all(labels.get(k) == v for k, v in selector.items())
+    check("the enabled policy selects the portal and not the model runtime",
+          picks(portal["spec"]["template"]["metadata"]["labels"], sel)
+          and not picks(runtime["spec"]["template"]["metadata"]["labels"], sel))
+    service = next(o for o in locked if o["kind"] == "Service"
+                   and o["metadata"]["name"] == portal["metadata"]["name"])
+    ingress = pol["spec"].get("ingress") or []
+    ports = ingress[0].get("ports") if len(ingress) == 1 else []
+    check("it restricts ingress to the TCP service port and leaves egress open",
+          ports == [{"port": service["spec"]["ports"][0]["port"], "protocol": "TCP"}]
+          and pol["spec"].get("policyTypes") == ["Ingress"]
+          and "egress" not in pol["spec"])
+
     print("only this release reaches the model runtime (CVE-2025-63389)")
     # Ollama's API takes no credentials, and a ClusterIP Service answers every
     # pod in every namespace: without a policy any of them could pull, replace
@@ -238,8 +266,6 @@ def main() -> int:
     sel = pol.get("spec", {}).get("podSelector", {}).get("matchLabels", {})
     frm = ((pol.get("spec", {}).get("ingress") or [{}])[0].get("from") or [{}])[0] \
         .get("podSelector", {}).get("matchLabels", {})
-    def picks(labels: dict, sel: dict) -> bool:
-        return bool(sel) and all(labels.get(k) == v for k, v in sel.items())
     check("one policy, on the model runtime's pods",
           picks(run["spec"]["template"]["metadata"]["labels"], sel)
           and not picks(portal["spec"]["template"]["metadata"]["labels"], sel)
