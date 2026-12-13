@@ -75,6 +75,12 @@ service:
   port: 8471
   annotations: {}
 
+networkPolicy:
+  # Off by default so existing installs keep their current network behaviour.
+  # When enabled, ingress is limited to the service port. Egress remains open:
+  # the portal reaches clusters, git repositories and APIs the chart cannot know.
+  enabled: false
+
 ingress:
   enabled: false
   className: ""
