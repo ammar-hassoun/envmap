@@ -256,6 +256,47 @@ def main() -> int:
     check(f"the runtime is past 0.12.6, whose GGUF loader reads out of bounds ({tag})",
           tuple(int(x) for x in tag.split(".")) >= (0, 40, 17))
 
+    print("the chart README documents every value, and ships in the package")
+    # Artifact Hub shows the chart README on the chart page. A value added
+    # to values.yaml without a row here would silently vanish from that
+    # page, so the table and the file it is generated from are pinned
+    # together: every leaf path (list entries by index) must be named.
+    readme = CHART / "README.md"
+    check("the chart has a README", readme.is_file())
+    if readme.is_file():
+        text = readme.read_text()
+
+        def leaf_paths(node, prefix=""):
+            if isinstance(node, dict) and node:
+                out = []
+                for key, val in node.items():
+                    out += leaf_paths(val, f"{prefix}.{key}" if prefix else key)
+                return out
+            if isinstance(node, list) and node:
+                out = []
+                for i, val in enumerate(node):
+                    out += leaf_paths(val, f"{prefix}[{i}]")
+                return out
+            return [prefix]
+
+        missing = [p for p in leaf_paths(vals) if f"`{p}`" not in text]
+        check(f"every value in values.yaml is in the README table, "
+              f"missing: {missing}", not missing)
+        check("the README shows how to install the chart",
+              "helm install" in text)
+        check("the README shows how to upgrade the chart",
+              "helm upgrade" in text)
+        import tarfile, tempfile                              # noqa: PLC0415
+        with tempfile.TemporaryDirectory() as td:
+            pkg = subprocess.run(["helm", "package", str(CHART), "-d", td],
+                                 capture_output=True, text=True)
+            check("helm package succeeds", pkg.returncode == 0)
+            if pkg.returncode == 0:
+                tgz = next(pathlib.Path(td).glob("*.tgz"))
+                names = tarfile.open(tgz).getnames()
+                check("helm package includes README.md",
+                      any(n.endswith("/README.md") for n in names))
+
     print("OK" if not bad else f"{bad} FAILED")
     return bad
 
